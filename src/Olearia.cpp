@@ -1,94 +1,133 @@
 #include "daisy_patch.h"
 #include "daisysp.h"
-#include <math.h>
-#include <string>
+#include "util/CpuLoadMeter.h"
 
-// local includes
-#include "Generator.hpp"
+#include "Applet.hpp"
+#include "UIHardware.h"
+#include "applets/NoiseApplet.hpp"
+#include "applets/ReverbApplet.hpp"
 
 using namespace daisy;
-using namespace daisysp;
 
-DaisyPatch patch;
-float sample_rate;
-int counter;
-Parameter freq_in, shape_in, effect_in, wet_in;
+namespace
+{
 
-// FX, generators, etc.
-ReverbSc DSY_SDRAM_BSS reverb;
-FmOscillator DSY_SDRAM_BSS fm;
+constexpr uint32_t kOledUpdateRateMs    = 50;    // 20 Hz
+constexpr uint32_t kScreenSaverTimeOut  = 30000; // 30 seconds
+constexpr int      kNumMainMenuItems    = 1;
+constexpr int      kNumApplets          = 2;
 
-void UpdateControls() {
-	//patch.ProcessAllControls();
+DaisyPatch        patch;
+UI                ui;
+UiEventQueue      eventQueue;
+FullScreenItemMenu mainMenu;
+CpuLoadMeter      cpuLoad;
+
+// Reverb delay memory in SDRAM (exact size required by torus::Reverb)
+uint16_t DSY_SDRAM_BSS reverb_mem[torus::Reverb::kBufferSize];
+
+// Applets
+olearia::ReverbApplet reverbApplet(reverb_mem);
+olearia::NoiseApplet  noiseApplet;
+
+olearia::Applet* applets[kNumApplets] = {&reverbApplet, &noiseApplet};
+int              activeAppletIndex    = -1;
+
+// Menus
+AbstractMenu::ItemConfig mainMenuItems[kNumMainMenuItems];
+const char*              algoListValuesString[kNumApplets] = {"Reverb", "Noise"};
+MappedStringListValue    algoListValue(algoListValuesString, kNumApplets, 0);
+
+void InitUi()
+{
+    UI::SpecialControlIds specialControlIds;
+    specialControlIds.okBttnId      = bttnEncoder;
+    specialControlIds.menuEncoderId = encoderMain;
+
+    UiCanvasDescriptor oledDisplayDescriptor;
+    oledDisplayDescriptor.id_                = canvasOledDisplay;
+    oledDisplayDescriptor.handle_            = &patch.display;
+    oledDisplayDescriptor.updateRateMs_      = kOledUpdateRateMs;
+    oledDisplayDescriptor.screenSaverOn      = false;
+    oledDisplayDescriptor.screenSaverTimeOut = kScreenSaverTimeOut;
+    oledDisplayDescriptor.clearFunction_     = &ClearCanvas;
+    oledDisplayDescriptor.flushFunction_     = &FlushCanvas;
+
+    ui.Init(eventQueue,
+            specialControlIds,
+            {oledDisplayDescriptor},
+            canvasOledDisplay);
 }
 
-// AUDIO PROCESSOR
-static void AudioThrough(AudioHandle::InputBuffer in, AudioHandle::OutputBuffer out, size_t size) {
-	patch.ProcessAnalogControls();
-	fm.SetFreq(freq_in.Process());
-	fm.SetModIndex(shape_in.Process());
-	for (size_t i = 0; i < size; i++) {
-		out[0][i] = in[0][i]; // This is just a mult for now.
-		out[1][i] = in[1][i] + fm.Process();
-		reverb.Process(in[2][i], in[3][i], &out[2][i], &out[3][i]);
-	}
+void InitUiPages()
+{
+    mainMenuItems[0].type                            = AbstractMenu::ItemType::valueItem;
+    mainMenuItems[0].text                            = "Algorithm";
+    mainMenuItems[0].asMappedValueItem.valueToModify = &algoListValue;
+    mainMenu.Init(mainMenuItems, kNumMainMenuItems);
 }
 
-void UpdateOled() {
-	patch.ProcessDigitalControls();
-	patch.display.Fill(false);
-	// screensaver
-	if (counter > 1000) {
-		patch.display.Update();
-		return;
-	}
-	patch.DisplayControls(false);
-	//patch.display.DrawRect(50, 50, 85, 85, true, false);
-	/*
-	writeString(&patch, 50, 20, std::to_string(counter));
-	writeString(&patch, 50, 30, std::to_string((int) shape_in.Value()));
-	writeString(&patch, 50, 40, std::to_string((int) v_freq(freq_in.Value())));
-	//writeString(&patch, 20, 50, std::to_string(patch.encoder.Pressed()));
-	*/
-	patch.display.Update();
+void GenerateUiEvents()
+{
+    if(patch.encoder.RisingEdge())
+        eventQueue.AddButtonPressed(bttnEncoder, 1);
+
+    if(patch.encoder.FallingEdge())
+        eventQueue.AddButtonReleased(bttnEncoder);
+
+    const auto increments = patch.encoder.Increment();
+    if(increments != 0)
+        eventQueue.AddEncoderTurned(encoderMain, increments, 12);
 }
 
-int main(void) {
-	patch.Init();
-	//patch.seed.StartLog(false);
+void AudioCallback(AudioHandle::InputBuffer  in,
+                   AudioHandle::OutputBuffer out,
+                   size_t                    size)
+{
+    cpuLoad.OnBlockStart();
 
-	// init controls
-	freq_in.Init(patch.controls[patch.CTRL_1], 0.0f, 5.0f, Parameter::LINEAR);
-	shape_in.Init(patch.controls[patch.CTRL_2], 0.0f, 5.0f, Parameter::LINEAR);
-	effect_in.Init(patch.controls[patch.CTRL_2], 0.0f, 5.0f, Parameter::LINEAR);
-	wet_in.Init(patch.controls[patch.CTRL_4], 0.0f, 100.0f, Parameter::LINEAR);
+    patch.ProcessAllControls();
+    GenerateUiEvents();
 
-	patch.SetAudioBlockSize(48); // default
-	// TODO: Things don't sound right with this sample rate for some reason.
-	// See also: https://forum.electro-smith.com/t/revamped-audio-class-in-libdaisy/806
-	//patch.SetAudioSampleRate(SaiHandle::Config::SampleRate::SAI_96KHZ);
+    int selected = algoListValue.GetIndex();
+    if(selected < 0 || selected >= kNumApplets)
+        selected = 0;
 
-	sample_rate = patch.AudioSampleRate();
-	counter = 0;
-	// init voices
-	fm.Init(sample_rate);
-	reverb.Init(sample_rate);
-	reverb.SetFeedback(0.85f);
-    reverb.SetLpFreq(11000.0f);
+    if(selected != activeAppletIndex)
+    {
+        activeAppletIndex = selected;
+        applets[activeAppletIndex]->OnSelect();
+    }
 
-	patch.StartAdc();
-	patch.StartAudio(AudioThrough);
-	
-	// Warning: This needs to be called *after* StartAdc or the controls don't work...
-	//patch.SetAudioSampleRate(SaiHandle::Config::SampleRate::SAI_96KHZ);
+    applets[activeAppletIndex]->ProcessAudio(patch, in, out, size);
 
-	int last_update = patch.seed.system.GetNow();
-	while(true) {
-		//patch.DelayMs(1);
-		if (patch.seed.system.GetNow() - last_update > 17) {
-			UpdateOled();
-			last_update = patch.seed.system.GetNow();
-			counter++;
-		}
-	}
+    cpuLoad.OnBlockEnd();
+}
+
+} // namespace
+
+int main(void)
+{
+    patch.Init();
+    patch.SetAudioBlockSize(olearia::kAudioBlockSize);
+
+    const float sample_rate = patch.AudioSampleRate();
+    cpuLoad.Init(sample_rate, olearia::kAudioBlockSize);
+
+    for(int i = 0; i < kNumApplets; i++)
+    {
+        applets[i]->Init(sample_rate);
+    }
+
+    InitUi();
+    InitUiPages();
+    ui.OpenPage(mainMenu);
+
+    patch.StartAdc();
+    patch.StartAudio(AudioCallback);
+
+    while(true)
+    {
+        ui.Process();
+    }
 }

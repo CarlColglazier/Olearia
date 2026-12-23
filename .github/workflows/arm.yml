@@ -13,15 +13,14 @@ jobs:
     - uses: actions/checkout@v4
       with:
         submodules: recursive
-    - name: Install xPack ARM GCC
-      run: |
-        wget https://github.com/xpack-dev-tools/arm-none-eabi-gcc-xpack/releases/download/v10.3.1-2.1/xpack-arm-none-eabi-gcc-10.3.1-2.1-linux-x64.tar.gz
-        tar -xf xpack-arm-none-eabi-gcc-10.3.1-2.1-linux-x64.tar.gz
-        echo "${GITHUB_WORKSPACE}/xpack-arm-none-eabi-gcc-10.3.1-2.1/bin" >> $GITHUB_PATH
-    - name: make-libs
+    - name: Setup arm-none-eabi-gcc
+      uses: carlosperate/arm-none-eabi-gcc-action@v1
+      with:
+        release: '13.3.Rel1'
+    - name: Build libraries
       run: make libs
-    - name: make
-      run: make
+    - name: Build firmware
+      run: make -j
     - name: Archive
       uses: actions/upload-artifact@v4
       with:

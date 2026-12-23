@@ -1,6 +1,6 @@
 [submodule "lib/libDaisy"]
 	path = lib/libDaisy
-	url = git@github.com:electro-smith/libDaisy.git
+	url = https://github.com/daisyaudio/libDaisy.git
 [submodule "lib/DaisySP"]
 	path = lib/DaisySP
-	url = git@github.com:electro-smith/DaisySP.git
+	url = https://github.com/daisyaudio/DaisySP.git
