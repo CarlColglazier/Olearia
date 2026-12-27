@@ -6,6 +6,7 @@
 
 #include "olearia_sdk.h"
 #include "olearia_applet.hpp"
+#include "olearia_patch_compat.hpp"
 #include "host/Crc32.hpp"
 #include "host/HostSidecars.hpp"
 #include "host/LivingTape.hpp"
@@ -205,6 +206,44 @@ void TestParamMapping()
     CHECK(Near(olearia_sdk::MapParamValue(meta.params[2], 0.99f), 3.0f));
 }
 
+void TestPatchCompat()
+{
+    OleariaHostApi api{};
+    api.sample_rate = 48000.0f;
+
+    olearia_sdk::PatchCompat p;
+    p.Init(&api);
+    CHECK(Near(p.AudioSampleRate(), 48000.0f));
+
+    OleariaAudioFrame frame{};
+    frame.ctrl[0]      = 0.25f;
+    frame.ctrl[3]      = 0.75f;
+    frame.gate_in[0]   = 1u;
+    frame.gate_trig[1] = 1u;
+
+    p.BeginBlock(&frame);
+    p.ProcessAllControls();
+    CHECK(Near(p.GetKnobValue(olearia_sdk::PatchCompat::CTRL_1), 0.25f));
+    CHECK(Near(p.controls[3].GetRawFloat(), 0.75f));
+    CHECK(p.gate_input[olearia_sdk::PatchCompat::GATE_IN_1].State());
+    CHECK(!p.gate_input[olearia_sdk::PatchCompat::GATE_IN_1].Trig());
+    CHECK(p.gate_input[olearia_sdk::PatchCompat::GATE_IN_2].Trig());
+
+    p.seed.dac.WriteValue(olearia_sdk::PatchCompat::DacProxy::Channel::ONE, 2048u);
+    p.seed.dac.WriteValue(olearia_sdk::PatchCompat::DacProxy::Channel::TWO, 4095u);
+    CHECK(Near(frame.cv_out[0], 2048.0f / 4095.0f));
+    CHECK(Near(frame.cv_out[1], 1.0f));
+
+    p.gate_output.Write(true);
+    CHECK(frame.gate_out == 1u);
+
+    p.OnEncoder(3, true);
+    CHECK(p.encoder.Increment() == 3);
+    CHECK(p.encoder.Increment() == 0);
+    CHECK(p.encoder.RisingEdge());
+    CHECK(!p.encoder.RisingEdge());
+}
+
 } // namespace
 
 int main()
@@ -215,6 +254,7 @@ int main()
     TestSceneDeck();
     TestHostSidecars();
     TestParamMapping();
+    TestPatchCompat();
 
     std::printf("[HOST TESTS] passed=%d failed=%d\n", g_passed, g_failed);
     return g_failed == 0 ? 0 : 1;
