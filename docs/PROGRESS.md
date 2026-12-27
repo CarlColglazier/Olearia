@@ -14,7 +14,16 @@
 - Modernized `Dockerfile`, `.vscode/c_cpp_properties.json`, `src/ringverb/`, `src/UIHardware.h`, and `src/util.{hpp,cpp}` (zero-heap `const char*`, `powf`).
 - Verified native macOS Apple Silicon ARM toolchain (`/opt/homebrew/bin/arm-none-eabi-gcc` 16.2.1, `dfu-util`, `cmake`).
 
-### Architectural Upgrades Completed (`2026-12-26`, Uncommitted)
+### Committed on `dev` (`1442bf2`, `d17cf2e`, `b256088`; `master` reset to `ccc979d`)
+- **Host OS Upgrades (since `b256088`):**
+  - `src/host/SceneDeck.hpp`: 4-snapshot Scene Deck (`ctrl[4]` + optional `save_state`/`load_state` blob up to `1024 B`, `GATE IN 2` mask flag) with 3% physical knob soft-takeover pickup in `src/Olearia.cpp`.
+  - `src/host/HostSidecars.hpp`: Block-rate `MasterClock` (`OleariaClock`) + triangle LFO/S&H with internal bipolar attenuverter modulation onto `CTRL 1–4`.
+  - `src/host/OleariaUi.hpp`: Added `SceneSidecarPage` (`[Scenes & Mod]`) for scene capture/recall, `GATE IN 2` advance toggle, `BPM`, and `LFO>C1..C4` modulation depths.
+  - `src/host/Watchdog.hpp`: STM32H750 `IWDG1` independent watchdog (~2 s timeout on LSI, debugger-freeze enabled, `RCC->RSR` reset detection with `"WDT reset!"` toast).
+  - `sdk/olearia_patch_compat.hpp`: Header-only `PatchCompat` shim mapping common `libDaisy` `DaisyPatch` idioms onto `OleariaAudioFrame`/`OleariaHostApi`, demonstrated by `applets/compat_trem/`.
+  - `tools/host_tests/` (`make test-host`) & `tools/crash_decode.py` (`CrashRecord` → `arm-none-eabi-addr2line` decoder).
+  - 3 signature `.olr` applets (`applets/chaos/`, `applets/tape_delay/`, `applets/tape_grain/`) plus `applets/compat_trem/` — 7 total `.olr` applets passing ELF gatekeeper, 6-scenario simulator, and `verify_olr`.
+  - `.github/workflows/arm.yml`: runs `make test-host` and triggers on both `master` and `dev`.
 - **ABI v1 Declarative Parameter & Metadata Schema (`sdk/olearia_sdk.h`, `sdk/olearia_applet.hpp`):**
   - Replaced plain parameter label strings with `OleariaParamDesc` (`28 B`: `name`, `mode`, `curve`, `unit`, `steps`, `min_val`, `max_val`, `default_val`) and Host-pre-mapped `ctrl_val[4]` in `OleariaAudioFrame`.
   - Fixed-width 388-byte ARM32 `OleariaAppletHeader` (`56 B` `OleariaBinaryPrefix` + `304 B` `OleariaAppletMeta` + 7 callbacks including `save_state`/`load_state`, zero C `enum` types across the ABI boundary, compile-time `_Static_assert` checks).
@@ -44,11 +53,12 @@
 1. **Hardware Bring-Up Checklist (on Daisy Patch):**
    - [ ] Verify built-in Reverb audio (`IN 1–2 → OUT 1–2`), `CTRL 1–4` unit readouts, `GATE IN 1` Freeze, Living Tape `TP:R`/`TP:H`, and Jack Map X-Ray.
    - [ ] Verify encoder opens **OLEARIA** browser (auto-holding Living Tape) and 30 s OLED screensaver sleeps/wakes cleanly.
-   - [ ] Copy `build/applets/{reverb,noise,scope}.olr` to a FAT32 MicroSD card under `/applets/`, run `[Rescan SD]` (note: if `NO SD` occurs on a specific card, try `SdmmcHandler::BusWidth::BITS_1` in `src/host/AppletLoader.cpp`).
+   - [ ] Copy `build/applets/*.olr` (all 7: `reverb`, `noise`, `scope`, `tape_grain`, `chaos`, `tape_delay`, `compat_trem`) to a FAT32 MicroSD card under `/applets/`, run `[Rescan SD]` (note: if `NO SD` occurs on a specific card, try `SdmmcHandler::BusWidth::BITS_1` in `src/host/AppletLoader.cpp`).
    - [ ] Load `S:`/`H:` applets dynamically from SD / 8 MiB Hot Bank and verify audio/CV/OLED behavior.
-   - [ ] Test `[Save Default]` across a power cycle (A/B QSPI sectors `0x90000000`/`0x90001000`) and `CrashGuard` instant recovery.
-2. **Commit & Push Olearia v2:**
-   - Once hardware verification looks solid, commit all v2 changes and confirm GitHub Actions CI passes.
+   - [ ] Test `SceneDeck` capture/recall, 3% knob pickup, `GATE IN 2` Scene Advance, and `SceneSidecarPage` (`BPM` / `LFO>C1..C4`).
+   - [ ] Test `[Save Default]` across a power cycle (A/B QSPI sectors `0x90000000`/`0x90001000`), `CrashGuard` instant recovery, and `IWDG1` watchdog reset.
+2. **Merge `dev` → `master` when hardware-verified:**
+   - Once hardware verification looks solid, push/merge `dev` into `master` and confirm GitHub Actions CI passes.
 3. **Upstream `daisyaudio/libDaisy` Bug Report (Pinned for later):**
    - `Stack<T, capacity>(std::initializer_list<T>)` in `lib/libDaisy/src/util/Stack.h` passes `buffer_` to `StackBase` before `buffer_` is default-initialized (C++ base-before-member UB), silently zeroing `UiCanvasDescriptor::screenSaverTimeOut` since PR `#445` (`da2df485`). Also `UI::Process()` re-flushes the blank screen every loop once `screenSaverOn == true`. Worked around cleanly in `src/Olearia.cpp`.
 
