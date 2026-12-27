@@ -10,6 +10,7 @@
 #include "host/Crc32.hpp"
 #include "host/HostSidecars.hpp"
 #include "host/LivingTape.hpp"
+#include "host/QspiSettings.hpp"
 #include "host/SceneDeck.hpp"
 #include "host/SdramArena.hpp"
 
@@ -244,6 +245,47 @@ void TestPatchCompat()
     CHECK(!p.encoder.RisingEdge());
 }
 
+void TestQspiSettingsStore()
+{
+    daisy::QSPIHandle qspi;
+    qspi.Clear();
+
+    olearia::QspiSettingsStore store(qspi);
+    CHECK(!store.Init()); // blank flash -> defaults
+    CHECK(store.Data().screensaver_timeout_ms == 30000u);
+    CHECK(store.Data().guardrails_enabled == 1u);
+
+    // First write -> sector A (seq=1)
+    std::strncpy(store.Data().default_applet, "chaos.olr", sizeof(store.Data().default_applet) - 1);
+    store.Data().screensaver_timeout_ms = 60000u;
+    CHECK(store.Save());
+
+    // Second write -> sector B (seq=2)
+    std::strncpy(store.Data().default_applet, "tape_grain.olr", sizeof(store.Data().default_applet) - 1);
+    store.Data().guardrails_enabled = 0u;
+    CHECK(store.Save());
+
+    // Reload -> must pick newest valid (sector B)
+    olearia::QspiSettingsStore reload1(qspi);
+    CHECK(reload1.Init());
+    CHECK(std::strcmp(reload1.Data().default_applet, "tape_grain.olr") == 0);
+    CHECK(reload1.Data().guardrails_enabled == 0u);
+
+    // Corrupt sector B -> must fail over cleanly to sector A
+    qspi.mem[olearia::QspiSettingsStore::kSectorB + 20u] ^= 0xFFu;
+    olearia::QspiSettingsStore reload2(qspi);
+    CHECK(reload2.Init());
+    CHECK(std::strcmp(reload2.Data().default_applet, "chaos.olr") == 0);
+    CHECK(reload2.Data().screensaver_timeout_ms == 60000u);
+
+    // Corrupt sector A too -> must fall back to defaults
+    qspi.mem[olearia::QspiSettingsStore::kSectorA + 20u] ^= 0xFFu;
+    olearia::QspiSettingsStore reload3(qspi);
+    CHECK(!reload3.Init());
+    CHECK(reload3.Data().screensaver_timeout_ms == 30000u);
+    CHECK(reload3.Data().guardrails_enabled == 1u);
+}
+
 } // namespace
 
 int main()
@@ -255,6 +297,7 @@ int main()
     TestHostSidecars();
     TestParamMapping();
     TestPatchCompat();
+    TestQspiSettingsStore();
 
     std::printf("[HOST TESTS] passed=%d failed=%d\n", g_passed, g_failed);
     return g_failed == 0 ? 0 : 1;

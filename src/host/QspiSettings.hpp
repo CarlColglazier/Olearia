@@ -3,8 +3,46 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#if !defined(OLEARIA_HOST_TEST)
 #include "per/qspi.h"
 #include "stm32h7xx.h"
+#else
+namespace daisy
+{
+struct QSPIHandle
+{
+    enum class Result
+    {
+        OK = 0,
+        ERR,
+    };
+    uint8_t mem[8192];
+    bool    fail_next_write = false;
+    void    Clear() { std::memset(mem, 0xFF, sizeof(mem)); }
+    Result  Erase(uint32_t start, uint32_t end)
+    {
+        if(end > sizeof(mem) || start > end)
+            return Result::ERR;
+        std::memset(mem + start, 0xFF, end - start);
+        return Result::OK;
+    }
+    Result Write(uint32_t addr, uint32_t size, uint8_t* data)
+    {
+        if(fail_next_write)
+        {
+            fail_next_write = false;
+            return Result::ERR;
+        }
+        if(addr + size > sizeof(mem))
+            return Result::ERR;
+        std::memcpy(mem + addr, data, size);
+        return Result::OK;
+    }
+    void* GetData(uint32_t addr) { return addr < sizeof(mem) ? (mem + addr) : nullptr; }
+};
+} // namespace daisy
+inline void SCB_InvalidateDCache_by_Addr(uint32_t*, int32_t) {}
+#endif
 #include "host/Crc32.hpp"
 
 namespace olearia
