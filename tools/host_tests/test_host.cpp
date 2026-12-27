@@ -14,6 +14,7 @@
 #include "host/SceneDeck.hpp"
 #include "host/SdramArena.hpp"
 #include "host/UsbProtocol.hpp"
+#include "host/UsbService.hpp"
 
 namespace
 {
@@ -351,6 +352,98 @@ void TestUsbProtocol()
     CHECK(std::memcmp(dst.data(), src.data(), src.size()) == 0);
 }
 
+void FakeUsbTx(const uint8_t* data, size_t len, void* user)
+{
+    auto* tx = static_cast<std::vector<uint8_t>*>(user);
+    tx->insert(tx->end(), data, data + len);
+}
+
+bool DecodeFirstResponse(const std::vector<uint8_t>& tx, olearia::UsbProto::Frame& out)
+{
+    olearia::UsbProto::FrameDecoder dec;
+    for(uint8_t b : tx)
+    {
+        if(dec.FeedByte(b, out))
+            return true;
+    }
+    return false;
+}
+
+void TestUsbService()
+{
+    std::vector<uint8_t> upload_buf(1024u, 0);
+    std::vector<uint8_t> tx;
+    olearia::UsbService  svc(upload_buf.data(), upload_buf.size(), &FakeUsbTx, &tx);
+
+    olearia::UsbService::StatusSnapshot st{23u, 2u, 0x05u, 0u};
+    svc.SetStatus(st);
+
+    olearia::UsbService::CrashSnapshot cr{};
+    cr.cfsr        = 0x82u;
+    cr.pc          = 0x24040668u;
+    cr.crash_count = 1u;
+    std::strncpy(cr.applet_name, "chaos.olr", sizeof(cr.applet_name) - 1);
+    svc.SetCrash(cr);
+
+    uint8_t                  wire[olearia::UsbProto::kMaxFrame];
+    olearia::UsbProto::Frame resp{};
+
+    // PING
+    size_t n = olearia::UsbProto::EncodeFrame(olearia::UsbProto::CMD_PING, 1u, nullptr, 0u, wire, sizeof(wire));
+    tx.clear();
+    svc.FeedBytes(wire, n);
+    CHECK(DecodeFirstResponse(tx, resp) && resp.cmd == olearia::UsbProto::RESP_OK && resp.seq == 1u);
+    CHECK(resp.len == 1u && resp.payload[0] == olearia::UsbProto::kVersion);
+
+    // STATUS
+    n = olearia::UsbProto::EncodeFrame(olearia::UsbProto::CMD_STATUS, 2u, nullptr, 0u, wire, sizeof(wire));
+    tx.clear();
+    svc.FeedBytes(wire, n);
+    CHECK(DecodeFirstResponse(tx, resp) && resp.cmd == olearia::UsbProto::RESP_OK && resp.len == 4u);
+    CHECK(resp.payload[0] == 23u && resp.payload[1] == 2u && resp.payload[2] == 0x05u);
+
+    // GET_CRASH
+    n = olearia::UsbProto::EncodeFrame(olearia::UsbProto::CMD_GET_CRASH, 3u, nullptr, 0u, wire, sizeof(wire));
+    tx.clear();
+    svc.FeedBytes(wire, n);
+    CHECK(DecodeFirstResponse(tx, resp) && resp.cmd == olearia::UsbProto::RESP_OK && resp.len == 60u);
+    CHECK(std::strcmp(reinterpret_cast<const char*>(resp.payload + 28u), "chaos.olr") == 0);
+
+    // RUN_HOT before upload must return ERR_BAD_STATE
+    n = olearia::UsbProto::EncodeFrame(olearia::UsbProto::CMD_RUN_HOT, 4u, nullptr, 0u, wire, sizeof(wire));
+    tx.clear();
+    svc.FeedBytes(wire, n);
+    CHECK(DecodeFirstResponse(tx, resp) && resp.cmd == olearia::UsbProto::RESP_ERR
+          && resp.payload[0] == olearia::UsbProto::ERR_BAD_STATE);
+
+    // Complete upload + RUN_HOT
+    const uint8_t  blob[8] = {0x4F, 0x4C, 0x52, 0x41, 1, 2, 3, 4};
+    const uint32_t sz      = sizeof(blob);
+    const uint32_t crc     = olearia::ComputeCrc32(blob, sizeof(blob));
+    uint8_t        begin[8];
+    std::memcpy(begin, &sz, 4u);
+    std::memcpy(begin + 4u, &crc, 4u);
+    n = olearia::UsbProto::EncodeFrame(olearia::UsbProto::CMD_UPLOAD_BEGIN, 5u, begin, 8u, wire, sizeof(wire));
+    svc.FeedBytes(wire, n);
+
+    uint8_t chunk[12] = {0, 0, 0, 0};
+    std::memcpy(chunk + 4u, blob, sizeof(blob));
+    n = olearia::UsbProto::EncodeFrame(olearia::UsbProto::CMD_UPLOAD_CHUNK, 6u, chunk, sizeof(chunk), wire, sizeof(wire));
+    svc.FeedBytes(wire, n);
+
+    n = olearia::UsbProto::EncodeFrame(olearia::UsbProto::CMD_UPLOAD_END, 7u, nullptr, 0u, wire, sizeof(wire));
+    svc.FeedBytes(wire, n);
+
+    n = olearia::UsbProto::EncodeFrame(olearia::UsbProto::CMD_RUN_HOT, 8u, nullptr, 0u, wire, sizeof(wire));
+    tx.clear();
+    svc.FeedBytes(wire, n);
+    CHECK(DecodeFirstResponse(tx, resp) && resp.cmd == olearia::UsbProto::RESP_OK);
+
+    size_t uploaded = 0u;
+    CHECK(svc.TakeRunHotRequest(&uploaded) && uploaded == sizeof(blob));
+    CHECK(!svc.TakeRunHotRequest());
+}
+
 } // namespace
 
 int main()
@@ -364,6 +457,7 @@ int main()
     TestPatchCompat();
     TestQspiSettingsStore();
     TestUsbProtocol();
+    TestUsbService();
 
     std::printf("[HOST TESTS] passed=%d failed=%d\n", g_passed, g_failed);
     return g_failed == 0 ? 0 : 1;

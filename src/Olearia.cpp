@@ -20,6 +20,7 @@
 #include "host/QspiSettings.hpp"
 #include "host/SceneDeck.hpp"
 #include "host/SdramArena.hpp"
+#include "host/UsbService.hpp"
 #include "host/Watchdog.hpp"
 
 #define OLEARIA_ITCM_TEXT __attribute__((section(".itcmram_text")))
@@ -72,6 +73,13 @@ olearia::SceneSidecarPage sceneSidecarPage(uiState);
 olearia::SettingsPage     settingsPage(uiState);
 olearia::BrowserPage      browserPage(uiState, sceneSidecarPage, settingsPage);
 olearia::HudPage          hudPage(uiState, browserPage);
+
+constexpr size_t kUsbUploadStagingBytes = 512u * 1024u;
+void UsbTxStub(const uint8_t*, size_t, void*) {}
+olearia::UsbService usbService(
+    g_sdram.hot_bank + (olearia::SdramMap::kHotBankBytes - kUsbUploadStagingBytes),
+    kUsbUploadStagingBytes,
+    &UsbTxStub);
 
 // Audio-thread synchronization & fade state
 volatile AudioRunState              audioState   = AudioRunState::PAUSED;
@@ -801,10 +809,11 @@ int main(void)
         voctOffset[i] = settings.Data().voct_offset[i];
     }
 
-    // 8. Initialize 24 MiB Living Tape & 8 MiB SDRAM Hot Bank
+    // 8. Initialize 24 MiB Living Tape & 8 MiB SDRAM Hot Bank (reserve top 512 KB for USB upload)
     livingTape.Init(reinterpret_cast<olearia::LivingTape::Storage*>(g_sdram.living_tape_raw),
                     settings.Data().tape_ch_mode);
-    appletLoader.SetHotBank(g_sdram.hot_bank, sizeof(g_sdram.hot_bank));
+    appletLoader.SetHotBank(g_sdram.hot_bank,
+                            sizeof(g_sdram.hot_bank) - kUsbUploadStagingBytes);
 
     uiState.host_api    = &hostApi;
     uiState.loader      = &appletLoader;
