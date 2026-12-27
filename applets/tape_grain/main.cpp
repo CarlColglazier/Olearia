@@ -76,9 +76,14 @@ void AppletProcess(OleariaAudioFrame* frame)
     OleariaLivingTapeInfo tape{};
     const bool has_tape = g_host && g_host->get_living_tape && g_host->get_living_tape(&tape);
 
+    const float max_pos_samples = (has_tape && tape.valid_frames > 256u)
+                                      ? ((tape.valid_frames < (48000u * 6u))
+                                             ? static_cast<float>(tape.valid_frames - 128u)
+                                             : (48000.0f * 6.0f))
+                                      : 200.0f;
     const float grain_samples = size_ms * 0.001f * g_sr;
     const float phase_inc     = 1.0f / (grain_samples > 64.0f ? grain_samples : 64.0f);
-    const float base_delay    = olearia_sdk::Lerp(200.0f, 48000.0f * 6.0f, pos_norm);
+    const float base_delay    = olearia_sdk::Lerp(200.0f, max_pos_samples, pos_norm);
 
     // Self-slice on unpatched IN 3 transient, or drum-keyed when IN 3 is patched
     if(frame->in_trig[2] != 0u || frame->gate_trig[0] != 0u)
