@@ -1,0 +1,221 @@
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <vector>
+
+#include "olearia_sdk.h"
+#include "olearia_applet.hpp"
+#include "host/Crc32.hpp"
+#include "host/HostSidecars.hpp"
+#include "host/LivingTape.hpp"
+#include "host/SceneDeck.hpp"
+#include "host/SdramArena.hpp"
+
+namespace
+{
+
+int g_failed = 0;
+int g_passed = 0;
+
+void Check(bool cond, const char* expr, int line)
+{
+    if(cond)
+    {
+        g_passed++;
+    }
+    else
+    {
+        std::fprintf(stderr, "FAIL line %d: %s\n", line, expr);
+        g_failed++;
+    }
+}
+
+#define CHECK(expr) Check((expr), #expr, __LINE__)
+
+bool Near(float a, float b, float eps = 1e-4f)
+{
+    return std::fabs(a - b) <= eps;
+}
+
+void TestCrc32()
+{
+    const uint8_t data[] = {'1', '2', '3', '4', '5', '6', '7', '8', '9'};
+    CHECK(olearia::ComputeCrc32(data, sizeof(data)) == 0xCBF43926u);
+}
+
+void TestSdramArena()
+{
+    std::vector<uint8_t> backing(4096, 0xAA);
+    olearia::SdramArena  arena(backing.data(), backing.size());
+
+    CHECK(arena.Alloc(0, 32) == nullptr);
+    void* p1 = arena.Alloc(13, 4); // must enforce >= 32B alignment
+    CHECK(p1 != nullptr);
+    CHECK((reinterpret_cast<uintptr_t>(p1) & 31u) == 0u);
+    CHECK(*static_cast<uint8_t*>(p1) == 0); // zeroed
+
+    const size_t mark = arena.Mark();
+    void*        p2   = arena.Alloc(100, 64);
+    CHECK(p2 != nullptr);
+    CHECK((reinterpret_cast<uintptr_t>(p2) & 63u) == 0u);
+
+    arena.Rollback(mark);
+    CHECK(arena.UsedBytes() == mark);
+
+    CHECK(arena.Alloc(backing.size() + 1, 32) == nullptr); // OOM safe
+    arena.Reset();
+    CHECK(arena.UsedBytes() == 0u);
+}
+
+void TestLivingTape()
+{
+    // Allocate Storage on heap so we don't blow stack (24 MB)
+    std::vector<uint8_t> raw(sizeof(olearia::LivingTape::Storage), 0);
+    auto*                storage = reinterpret_cast<olearia::LivingTape::Storage*>(raw.data());
+
+    olearia::LivingTape tape;
+    tape.Init(storage, OLEARIA_TAPE_MODE_DRY_WET);
+
+    float in_buf[4][4]  = {{0.1f, 0.2f, 0.3f, 0.4f}, {0.5f, 0.6f, 0.7f, 0.8f}, {0}, {0}};
+    float out_buf[4][4] = {{-0.1f, -0.2f, -0.3f, -0.4f}, {-0.5f, -0.6f, -0.7f, -0.8f}, {0}, {0}};
+    const float* in_p[4]  = {in_buf[0], in_buf[1], in_buf[2], in_buf[3]};
+    const float* out_p[4] = {out_buf[0], out_buf[1], out_buf[2], out_buf[3]};
+
+    tape.RecordBlockIsr(in_p, out_p, 4);
+
+    OleariaLivingTapeInfo info{};
+    CHECK(tape.GetInfo(&info));
+    CHECK(info.valid_frames == 4u);
+    CHECK(info.write_head == 4u);
+    CHECK(Near(olearia_sdk::ReadTapeInterpolated(info, 0, 1.0f), 0.4f));
+    CHECK(Near(olearia_sdk::ReadTapeInterpolated(info, 0, 2.0f), 0.3f));
+    CHECK(Near(olearia_sdk::ReadTapeInterpolated(info, 0, 1.5f), 0.35f));
+    CHECK(Near(olearia_sdk::ReadTapeInterpolated(info, 2, 1.0f), -0.4f));
+
+    // Menu auto-hold must preserve prior frozen state
+    tape.SetFrozen(false);
+    tape.EnterMenuAutoHold();
+    CHECK(tape.IsFrozen());
+    tape.RecordBlockIsr(in_p, out_p, 4);
+    CHECK(tape.GetInfo(&info) && info.valid_frames == 4u); // paused
+    tape.ExitMenuAutoHold();
+    CHECK(!tape.IsFrozen());
+
+    tape.SetFrozen(true);
+    tape.EnterMenuAutoHold();
+    CHECK(tape.IsFrozen());
+    tape.ExitMenuAutoHold();
+    CHECK(tape.IsFrozen());
+}
+
+struct FakeState
+{
+    uint32_t value = 0;
+};
+FakeState g_fake_state;
+
+size_t FakeSave(void* dst, size_t max_bytes)
+{
+    if(max_bytes < sizeof(uint32_t))
+        return 0;
+    std::memcpy(dst, &g_fake_state.value, sizeof(uint32_t));
+    return sizeof(uint32_t);
+}
+
+bool FakeLoad(const void* src, size_t bytes)
+{
+    if(bytes < sizeof(uint32_t))
+        return false;
+    std::memcpy(&g_fake_state.value, src, sizeof(uint32_t));
+    return true;
+}
+
+void TestSceneDeck()
+{
+    OleariaAppletHeader hdr{};
+    hdr.save_state = &FakeSave;
+    hdr.load_state = &FakeLoad;
+
+    olearia::SceneDeck deck;
+    const float c0[4] = {0.1f, 0.2f, 0.3f, 0.4f};
+    const float c2[4] = {0.9f, 0.8f, 0.7f, 0.6f};
+
+    g_fake_state.value = 0x12345678u;
+    CHECK(deck.Capture(0, c0, &hdr));
+    g_fake_state.value = 0xDEADBEEFu;
+    CHECK(deck.Capture(2, c2, &hdr));
+
+    CHECK(deck.IsSlotValid(0));
+    CHECK(!deck.IsSlotValid(1));
+    CHECK(deck.IsSlotValid(2));
+
+    float recalled[4] = {0};
+    g_fake_state.value = 0;
+    CHECK(deck.Recall(0, recalled, &hdr));
+    CHECK(Near(recalled[0], 0.1f) && Near(recalled[3], 0.4f));
+    CHECK(g_fake_state.value == 0x12345678u);
+    CHECK(deck.NextValidScene() == 2u);
+
+    deck.SetGateAdvanceEnabled(true);
+    CHECK(deck.IsGateAdvanceEnabled());
+}
+
+void TestHostSidecars()
+{
+    olearia::HostSidecars sc;
+    sc.Init(48000.0f);
+    sc.SetBpm(120.0f); // 2 beats/sec -> 1500 blocks/beat @ 16 samples
+
+    int quarters = 0;
+    int sixteenths = 0;
+    for(int b = 0; b < 3000; b++) // 1.0 s = 2 beats
+    {
+        const OleariaClock clk = sc.TickBlock(16);
+        if(clk.tick_quarter)
+            quarters++;
+        if(clk.tick_16th)
+            sixteenths++;
+    }
+    CHECK(quarters == 2);
+    CHECK(sixteenths >= 7 && sixteenths <= 8);
+
+    sc.TriggerReset();
+    const OleariaClock r = sc.TickBlock(16);
+    CHECK(r.reset_trig == 1u && r.tick_quarter == 1u && r.tick_16th == 1u);
+
+    sc.SetCtrlModDepth(0, 1.0f);
+    const float m = sc.ApplyCtrlMod(0, 0.5f);
+    CHECK(m >= 0.0f && m <= 1.0f);
+    CHECK(sc.GetSampleAndHold01() >= 0.0f && sc.GetSampleAndHold01() <= 1.0f);
+}
+
+void TestParamMapping()
+{
+    constexpr OleariaAppletMeta meta
+        = olearia_sdk::MetaBuilder("Test", "Olearia")
+              .Param(0, "Lin", OLEARIA_CURVE_LINEAR, OLEARIA_UNIT_PCT, 0.0f, 100.0f, 0.5f)
+              .Param(1, "Exp", OLEARIA_CURVE_EXP, OLEARIA_UNIT_HZ, 100.0f, 10000.0f, 0.5f)
+              .Param(2, "Step", OLEARIA_CURVE_STEPPED, OLEARIA_UNIT_STEP, 0.0f, 3.0f, 0.0f, OLEARIA_CTRL_SMOOTH, 4)
+              .Build();
+
+    CHECK(Near(olearia_sdk::MapParamValue(meta.params[0], 0.25f), 25.0f));
+    CHECK(Near(olearia_sdk::MapParamValue(meta.params[1], 0.5f), 1000.0f, 1.0f));
+    CHECK(Near(olearia_sdk::MapParamValue(meta.params[2], 0.0f), 0.0f));
+    CHECK(Near(olearia_sdk::MapParamValue(meta.params[2], 0.99f), 3.0f));
+}
+
+} // namespace
+
+int main()
+{
+    TestCrc32();
+    TestSdramArena();
+    TestLivingTape();
+    TestSceneDeck();
+    TestHostSidecars();
+    TestParamMapping();
+
+    std::printf("[HOST TESTS] passed=%d failed=%d\n", g_passed, g_failed);
+    return g_failed == 0 ? 0 : 1;
+}

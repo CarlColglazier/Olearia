@@ -23,6 +23,8 @@ jobs:
       run: make -j
     - name: Build standalone .olr applets
       run: make applets
+    - name: Run host module unit tests
+      run: make test-host
     - name: Run native simulator and .olr verification tests
       run: make sim
     - name: Archive Host OS and .olr applets

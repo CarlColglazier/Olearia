@@ -64,8 +64,11 @@ class SdramArena
                 p <<= 1u;
             align = p;
         }
-        const size_t mask    = align - 1u;
-        const size_t aligned = (offset_ + mask) & ~mask;
+        const uintptr_t base_addr = reinterpret_cast<uintptr_t>(base_);
+        const uintptr_t cur_addr  = base_addr + offset_;
+        const uintptr_t mask      = align - 1u;
+        const uintptr_t aligned_a = (cur_addr + mask) & ~mask;
+        const size_t    aligned   = static_cast<size_t>(aligned_a - base_addr);
         if(aligned > capacity_ || bytes > (capacity_ - aligned))
             return nullptr;
 

@@ -13,10 +13,12 @@
 #include "host/AppletLoader.hpp"
 #include "host/BuiltinReverb.hpp"
 #include "host/CrashGuard.hpp"
+#include "host/HostSidecars.hpp"
 #include "host/LivingTape.hpp"
 #include "host/MpuGuard.hpp"
 #include "host/OleariaUi.hpp"
 #include "host/QspiSettings.hpp"
+#include "host/SceneDeck.hpp"
 #include "host/SdramArena.hpp"
 
 #define OLEARIA_ITCM_TEXT __attribute__((section(".itcmram_text")))
@@ -60,6 +62,8 @@ static_assert(sizeof(SdramPartition) == olearia::SdramMap::kTotalBytes,
 SdramPartition DSY_SDRAM_BSS g_sdram;
 
 olearia::LivingTape     livingTape;
+olearia::SceneDeck      sceneDeck;
+olearia::HostSidecars   hostSidecars;
 olearia::SdramArena     sdramArena(g_sdram.scratch_arena, sizeof(g_sdram.scratch_arena));
 olearia::AppletLoader   appletLoader;
 olearia::RuntimeUiState uiState;
@@ -458,6 +462,9 @@ bool SwitchToApplet(size_t index, bool show_toast)
         }
     }
 
+    // Reset per-applet Scene Deck on applet switch
+    sceneDeck.ClearAll();
+
     activeApplet          = loaded;
     uiState.active_header = loaded;
     ResumeAudioAfterSwap();
@@ -481,6 +488,9 @@ OLEARIA_ITCM_TEXT void AudioCallback(AudioHandle::InputBuffer  in,
     const AudioRunState        st  = audioState;
     const OleariaAppletHeader* app = const_cast<const OleariaAppletHeader*>(activeApplet);
 
+    // Advance Host Sidecars (MasterClock + internal LFO/S&H modulator)
+    const OleariaClock host_clk = hostSidecars.TickBlock(size);
+
     // Per-channel CTRL 1..4 conditioning (eliminates libDaisy + host double-smoothing)
     float ctrl_norm[OLEARIA_NUM_CTRLS];
     float ctrl_val[OLEARIA_NUM_CTRLS];
@@ -501,6 +511,9 @@ OLEARIA_ITCM_TEXT void AudioCallback(AudioHandle::InputBuffer  in,
             ctrlSmoothed[i] += 0.25f * (raw_adc - ctrlSmoothed[i]);
             ctrl_norm[i] = ctrlSmoothed[i];
         }
+
+        // Apply optional internal Host Sidecar modulation onto CTRL
+        ctrl_norm[i] = hostSidecars.ApplyCtrlMod(static_cast<size_t>(i), ctrl_norm[i]);
 
         ctrl_val[i] = app ? olearia_sdk::MapParamValue(app->meta.params[i], ctrl_norm[i])
                           : ctrl_norm[i];
@@ -584,16 +597,13 @@ OLEARIA_ITCM_TEXT void AudioCallback(AudioHandle::InputBuffer  in,
         frame.in_env[ch]  = inEnv[ch];
         frame.in_trig[ch] = in_trig[ch];
     }
+    // Mask GATE IN 2 when assigned to Scene Deck Advance so applet never double-triggers
+    const bool mask_g1       = sceneDeck.IsGateAdvanceEnabled();
     frame.gate_in[0]         = g0_state ? 1u : 0u;
-    frame.gate_in[1]         = g1_state ? 1u : 0u;
+    frame.gate_in[1]         = (!mask_g1 && g1_state) ? 1u : 0u;
     frame.gate_trig[0]       = g0_trig ? 1u : 0u;
-    frame.gate_trig[1]       = g1_trig ? 1u : 0u;
-    frame.clock.bpm          = 120.0f;
-    frame.clock.phase        = 0.0f;
-    frame.clock.running      = 0u;
-    frame.clock.tick_quarter = 0u;
-    frame.clock.tick_16th    = 0u;
-    frame.clock.reset_trig   = 0u;
+    frame.gate_trig[1]       = (!mask_g1 && g1_trig) ? 1u : 0u;
+    frame.clock              = host_clk;
     frame.midi_events        = nullptr;
     frame.midi_count         = 0u;
     frame.cv_out[0]          = 0.0f;
@@ -746,6 +756,7 @@ int main(void)
 
     const float sample_rate = patch.AudioSampleRate();
     cpuLoad.Init(sample_rate, kAudioBlockSize);
+    hostSidecars.Init(sample_rate);
     InitHostApi(sample_rate);
 
     // 7. Load power-loss atomic A/B QSPI settings (with D-Cache invalidation & CRC-32)

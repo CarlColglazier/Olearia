@@ -22,7 +22,7 @@ include $(SYSTEM_FILES_DIR)/Makefile
 
 APPLET_DIRS = $(wildcard applets/*)
 
-.PHONY: libs clean-libs applets clean-applets sim clean-all
+.PHONY: libs clean-libs applets clean-applets sim test-host clean-all
 
 libs:
 	$(MAKE) -j -C $(LIBDAISY_DIR)
@@ -55,5 +55,9 @@ clean-applets:
 sim:
 	$(MAKE) -C tools/olearia_sim test
 
+test-host:
+	$(MAKE) -C tools/host_tests test
+
 clean-all: clean clean-applets
 	$(MAKE) -C tools/olearia_sim clean
+	$(MAKE) -C tools/host_tests clean

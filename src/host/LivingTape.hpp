@@ -4,7 +4,18 @@
 #include <cstdint>
 #include <cstring>
 #include "olearia_sdk.h"
+#if !defined(OLEARIA_HOST_TEST)
 #include "host/MpuGuard.hpp"
+#else
+namespace olearia
+{
+struct MpuGuard
+{
+    static inline void SetLivingTapeWritable(bool) {}
+    static inline void SetLivingTapeWritableIsr(bool) {}
+};
+} // namespace olearia
+#endif
 #include "host/SdramArena.hpp"
 
 namespace olearia
@@ -104,9 +115,12 @@ class LivingTape
     }
 
     /** Called from AudioCallback ISR (placed in ITCMRAM). */
-    __attribute__((section(".itcmram_text"))) void RecordBlockIsr(const float* const* in,
-                                                                  const float* const* out,
-                                                                  size_t              size)
+#if !defined(OLEARIA_HOST_TEST)
+    __attribute__((section(".itcmram_text")))
+#endif
+    void RecordBlockIsr(const float* const* in,
+                        const float* const* out,
+                        size_t              size)
     {
         if(!storage_ || frozen_ || size == 0u)
             return;
