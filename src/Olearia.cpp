@@ -20,6 +20,7 @@
 #include "host/QspiSettings.hpp"
 #include "host/SceneDeck.hpp"
 #include "host/SdramArena.hpp"
+#include "host/Watchdog.hpp"
 
 #define OLEARIA_ITCM_TEXT __attribute__((section(".itcmram_text")))
 
@@ -66,9 +67,10 @@ olearia::SceneDeck      sceneDeck;
 olearia::HostSidecars   hostSidecars;
 olearia::SdramArena     sdramArena(g_sdram.scratch_arena, sizeof(g_sdram.scratch_arena));
 olearia::AppletLoader   appletLoader;
-olearia::RuntimeUiState uiState;
-olearia::BrowserPage    browserPage(uiState);
-olearia::HudPage        hudPage(uiState, browserPage);
+olearia::RuntimeUiState   uiState;
+olearia::SceneSidecarPage sceneSidecarPage(uiState);
+olearia::BrowserPage      browserPage(uiState, sceneSidecarPage);
+olearia::HudPage          hudPage(uiState, browserPage);
 
 // Audio-thread synchronization & fade state
 volatile AudioRunState              audioState   = AudioRunState::PAUSED;
@@ -76,7 +78,12 @@ volatile const OleariaAppletHeader* activeApplet = nullptr;
 volatile uint32_t                   fadeCounter  = 0;
 
 // Per-channel CTRL conditioning (single-stage, no double-smoothing!)
-float ctrlSmoothed[OLEARIA_NUM_CTRLS] = {0.5f, 0.5f, 0.5f, 0.5f};
+float ctrlSmoothed[OLEARIA_NUM_CTRLS]    = {0.5f, 0.5f, 0.5f, 0.5f};
+float lastRawAdc[OLEARIA_NUM_CTRLS]      = {0.5f, 0.5f, 0.5f, 0.5f};
+bool  ctrlLatched[OLEARIA_NUM_CTRLS]     = {false, false, false, false};
+float ctrlLatchVal[OLEARIA_NUM_CTRLS]    = {0.5f, 0.5f, 0.5f, 0.5f};
+float ctrlLatchOrigin[OLEARIA_NUM_CTRLS] = {0.5f, 0.5f, 0.5f, 0.5f};
+volatile bool pendingSceneAdvance        = false;
 
 // Host signal telemetry (in_env + in_trig with hysteresis & 10 ms holdoff)
 float    inEnv[OLEARIA_NUM_AUDIO_CH]         = {0.0f, 0.0f, 0.0f, 0.0f};
@@ -462,8 +469,11 @@ bool SwitchToApplet(size_t index, bool show_toast)
         }
     }
 
-    // Reset per-applet Scene Deck on applet switch
+    // Reset per-applet Scene Deck and soft-takeover latches on applet switch
     sceneDeck.ClearAll();
+    pendingSceneAdvance = false;
+    for(int i = 0; i < OLEARIA_NUM_CTRLS; i++)
+        ctrlLatched[i] = false;
 
     activeApplet          = loaded;
     uiState.active_header = loaded;
@@ -497,18 +507,30 @@ OLEARIA_ITCM_TEXT void AudioCallback(AudioHandle::InputBuffer  in,
     for(int i = 0; i < OLEARIA_NUM_CTRLS; i++)
     {
         // Daisy Patch CTRL hardware is inverted (flip = true)
-        const float   raw_adc = Clamp01(1.0f - patch.controls[i].GetRawFloat());
-        const uint8_t mode    = app ? app->meta.params[i].mode : OLEARIA_CTRL_SMOOTH;
+        const float raw_adc = Clamp01(1.0f - patch.controls[i].GetRawFloat());
+        lastRawAdc[i]       = raw_adc;
+
+        float eff_adc = raw_adc;
+        if(ctrlLatched[i])
+        {
+            // Release pickup latch once physical knob moves > 3% from recall position
+            if(fabsf(raw_adc - ctrlLatchOrigin[i]) > 0.03f)
+                ctrlLatched[i] = false;
+            else
+                eff_adc = ctrlLatchVal[i];
+        }
+
+        const uint8_t mode = app ? app->meta.params[i].mode : OLEARIA_CTRL_SMOOTH;
 
         if(mode == OLEARIA_CTRL_RAW_CV || mode == OLEARIA_CTRL_1VOCT)
         {
-            ctrl_norm[i]    = raw_adc;
-            ctrlSmoothed[i] = raw_adc;
+            ctrl_norm[i]    = eff_adc;
+            ctrlSmoothed[i] = eff_adc;
         }
         else
         {
             // Single-stage 1-pole LPF (~1.3 ms @ 3 kHz block rate)
-            ctrlSmoothed[i] += 0.25f * (raw_adc - ctrlSmoothed[i]);
+            ctrlSmoothed[i] += 0.25f * (eff_adc - ctrlSmoothed[i]);
             ctrl_norm[i] = ctrlSmoothed[i];
         }
 
@@ -526,6 +548,10 @@ OLEARIA_ITCM_TEXT void AudioCallback(AudioHandle::InputBuffer  in,
     const bool g1_state = patch.gate_input[DaisyPatch::GATE_IN_2].State();
     const bool g0_trig  = patch.gate_input[DaisyPatch::GATE_IN_1].Trig();
     const bool g1_trig  = patch.gate_input[DaisyPatch::GATE_IN_2].Trig();
+    if(g1_trig && sceneDeck.IsGateAdvanceEnabled())
+    {
+        pendingSceneAdvance = true;
+    }
     uiState.gate_in[0]  = g0_state;
     uiState.gate_in[1]  = g1_state;
 
@@ -742,10 +768,11 @@ int main(void)
     // 4. Enable hardware MPU isolation (RO Applet Code, XN RAM_D2, RO Living Tape, DTCM Stack Guard)
     olearia::MpuGuard::Init();
 
-    // 5. Explicitly initialize BACKUP_SRAM, enable Mem/Bus/UsageFault, check prior crash
+    // 5. Explicitly initialize BACKUP_SRAM, enable Mem/Bus/UsageFault, check prior crash/IWDG
+    const bool was_wdg_reset    = olearia::Watchdog::WasWatchdogReset();
     char       crashed_name[32] = {0};
     const bool did_crash        = olearia::CrashGuard::InitAndCheckCrash(
-        crashed_name, sizeof(crashed_name), &safePassthroughMode);
+        crashed_name, sizeof(crashed_name), &safePassthroughMode) || was_wdg_reset;
 
     // 6. Initialize DAC channels once via HAL so ISR can update DAC1->DHR12RD atomically
     patch.seed.dac.WriteValue(DacHandle::Channel::ONE, 0);
@@ -778,6 +805,8 @@ int main(void)
     uiState.host_api    = &hostApi;
     uiState.loader      = &appletLoader;
     uiState.living_tape = &livingTape;
+    uiState.scene_deck  = &sceneDeck;
+    uiState.sidecars    = &hostSidecars;
 
     // 9. Mount MicroSD (if present) and scan /applets/*.olr
     appletLoader.InitAndScan();
@@ -800,14 +829,22 @@ int main(void)
     SwitchToApplet(initial_idx, false);
     if(did_crash)
     {
-        uiState.ShowToast(safePassthroughMode ? "Safe mode!" : "Crash recovered!", 4000);
+        uiState.ShowToast(was_wdg_reset        ? "WDT reset!"
+                          : safePassthroughMode ? "Safe mode!"
+                                                : "Crash recovered!",
+                          4000);
     }
+
+    // Start independent hardware watchdog (~2 s timeout) after first applet is running
+    olearia::Watchdog::Start(1000u);
 
     const uint32_t boot_done_ms      = System::GetNow();
     bool           cleared_crash_cnt = false;
 
     while(true)
     {
+        olearia::Watchdog::Pet();
+
         // Clear CrashGuard boot-loop counter after 5 s of clean uptime
         if(!cleared_crash_cnt
            && static_cast<int32_t>(System::GetNow() - boot_done_ms)
@@ -870,11 +907,67 @@ int main(void)
             uiState.ShowToast(saved ? "Saved default!" : "Save failed!");
         }
 
+        if(uiState.requested_toggle_gate_adv)
+        {
+            uiState.requested_toggle_gate_adv = false;
+            sceneDeck.SetGateAdvanceEnabled(!sceneDeck.IsGateAdvanceEnabled());
+            uiState.ShowToast(sceneDeck.IsGateAdvanceEnabled() ? "G2 Adv ON" : "G2 Adv OFF");
+        }
+
+        if(uiState.requested_capture_scene >= 0)
+        {
+            const size_t slot = static_cast<size_t>(uiState.requested_capture_scene);
+            uiState.requested_capture_scene = -1;
+            float snap_ctrl[OLEARIA_NUM_CTRLS];
+            for(int i = 0; i < OLEARIA_NUM_CTRLS; i++)
+                snap_ctrl[i] = ctrlSmoothed[i];
+            PauseAudioForSwap();
+            const bool ok = sceneDeck.Capture(
+                slot, snap_ctrl, const_cast<const OleariaAppletHeader*>(activeApplet));
+            ResumeAudioAfterSwap();
+            if(ok)
+                uiState.ShowToast("Scene saved", 1200);
+        }
+
+        if(pendingSceneAdvance)
+        {
+            pendingSceneAdvance = false;
+            const size_t next   = sceneDeck.NextValidScene();
+            if(next != sceneDeck.GetActiveIndex() && sceneDeck.IsSlotValid(next))
+            {
+                uiState.requested_recall_scene = static_cast<int>(next);
+            }
+        }
+
+        if(uiState.requested_recall_scene >= 0)
+        {
+            const size_t slot = static_cast<size_t>(uiState.requested_recall_scene);
+            uiState.requested_recall_scene = -1;
+            float recalled[OLEARIA_NUM_CTRLS];
+            PauseAudioForSwap();
+            const bool ok = sceneDeck.Recall(
+                slot, recalled, const_cast<const OleariaAppletHeader*>(activeApplet));
+            if(ok)
+            {
+                for(int i = 0; i < OLEARIA_NUM_CTRLS; i++)
+                {
+                    ctrlLatched[i]     = true;
+                    ctrlLatchVal[i]    = recalled[i];
+                    ctrlLatchOrigin[i] = lastRawAdc[i];
+                    ctrlSmoothed[i]    = recalled[i];
+                }
+            }
+            ResumeAudioAfterSwap();
+            if(ok)
+                uiState.ShowToast("Scene loaded", 1200);
+        }
+
         const int req = uiState.requested_applet_index;
         if(req >= 0)
         {
             uiState.requested_applet_index = -1;
             SwitchToApplet(static_cast<size_t>(req), true);
+            olearia::Watchdog::Pet();
         }
     }
 }

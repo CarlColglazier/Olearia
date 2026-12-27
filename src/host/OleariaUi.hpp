@@ -11,7 +11,9 @@
 #include "UIHardware.h"
 #include "host/AppletLoader.hpp"
 #include "host/CrashGuard.hpp"
+#include "host/HostSidecars.hpp"
 #include "host/LivingTape.hpp"
+#include "host/SceneDeck.hpp"
 
 namespace olearia
 {
@@ -22,6 +24,8 @@ struct RuntimeUiState
     const OleariaHostApi*      host_api        = nullptr;
     AppletLoader*              loader          = nullptr;
     LivingTape*                living_tape     = nullptr;
+    SceneDeck*                 scene_deck      = nullptr;
+    HostSidecars*              sidecars        = nullptr;
     int                        active_index    = 0;
     volatile float             ctrl_values[4]  = {0.0f, 0.0f, 0.0f, 0.0f};
     volatile float             ctrl_mapped[4]  = {0.0f, 0.0f, 0.0f, 0.0f};
@@ -33,10 +37,13 @@ struct RuntimeUiState
     bool                       show_jack_map   = false;
 
     // Pending actions consumed safely by main()
-    volatile int  requested_applet_index = -1;
-    volatile bool requested_rescan       = false;
-    volatile bool requested_save_default = false;
-    volatile bool requested_toggle_tape  = false;
+    volatile int  requested_applet_index   = -1;
+    volatile bool requested_rescan         = false;
+    volatile bool requested_save_default   = false;
+    volatile bool requested_toggle_tape    = false;
+    volatile int  requested_capture_scene  = -1;
+    volatile int  requested_recall_scene   = -1;
+    volatile bool requested_toggle_gate_adv = false;
 
     // Toast notification banner
     char     toast_msg[32]   = {0};
@@ -116,10 +123,196 @@ inline void FormatParamValue(char* dst, size_t dst_len, const OleariaParamDesc& 
     dst[i] = '\0';
 }
 
+class SceneSidecarPage : public daisy::UiPage
+{
+  public:
+    explicit SceneSidecarPage(RuntimeUiState& state)
+    : state_(state), cursor_(0), save_mode_(false), editing_(false)
+    {
+    }
+
+    void OnShow() override
+    {
+        editing_ = false;
+        if(state_.living_tape)
+            state_.living_tape->EnterMenuAutoHold();
+    }
+
+    void OnHide() override
+    {
+        editing_ = false;
+        if(state_.living_tape)
+            state_.living_tape->ExitMenuAutoHold();
+    }
+
+    bool OnMenuEncoderTurned(int16_t turns, uint16_t) override
+    {
+        if(editing_ && state_.sidecars)
+        {
+            if(cursor_ == kRowBpm)
+            {
+                state_.sidecars->SetBpm(state_.sidecars->GetBpm() + static_cast<float>(turns * 2));
+            }
+            else if(cursor_ >= kRowLfo0 && cursor_ <= kRowLfo3)
+            {
+                const size_t c = static_cast<size_t>(cursor_ - kRowLfo0);
+                state_.sidecars->SetCtrlModDepth(
+                    c, state_.sidecars->GetCtrlModDepth(c) + static_cast<float>(turns) * 0.1f);
+            }
+            return true;
+        }
+
+        cursor_ += turns;
+        if(cursor_ < 0)
+            cursor_ = 0;
+        if(cursor_ >= kTotalRows)
+            cursor_ = kTotalRows - 1;
+        return true;
+    }
+
+    bool OnOkayButton(uint8_t numberOfPresses, bool) override
+    {
+        if(numberOfPresses == 0)
+            return true;
+
+        if(editing_)
+        {
+            editing_ = false;
+            return true;
+        }
+
+        if(cursor_ == kRowMode)
+        {
+            save_mode_ = !save_mode_;
+        }
+        else if(cursor_ >= kRowScene0 && cursor_ <= kRowScene3)
+        {
+            const int slot = cursor_ - kRowScene0;
+            if(save_mode_)
+                state_.requested_capture_scene = slot;
+            else
+                state_.requested_recall_scene = slot;
+        }
+        else if(cursor_ == kRowGateAdv)
+        {
+            state_.requested_toggle_gate_adv = true;
+        }
+        else if(cursor_ == kRowBpm || (cursor_ >= kRowLfo0 && cursor_ <= kRowLfo3))
+        {
+            editing_ = true;
+        }
+        else if(cursor_ == kRowBack)
+        {
+            Close();
+        }
+        return true;
+    }
+
+    void Draw(const daisy::UiCanvasDescriptor& canvas) override
+    {
+        if(canvas.id_ != canvasOledDisplay)
+            return;
+
+        auto& display = *reinterpret_cast<OledDisplayType*>(canvas.handle_);
+        display.DrawRect(0, 0, 127, 10, true, true);
+        display.SetCursor(2, 2);
+        display.WriteString(editing_ ? "SCENES/MOD [EDIT]" : "SCENES & MOD", Font_6x8, false);
+
+        const int kVisible = 5;
+        int       first    = cursor_ - (kVisible / 2);
+        if(first < 0)
+            first = 0;
+        if(first > kTotalRows - kVisible)
+            first = kTotalRows - kVisible;
+
+        for(int row = 0; row < kVisible && (first + row) < kTotalRows; row++)
+        {
+            const int  idx = first + row;
+            const int  y   = 13 + row * 10;
+            const bool sel = (idx == cursor_);
+
+            if(sel)
+                display.DrawRect(0, y - 1, 127, y + 8, true, true);
+
+            daisy::FixedCapStr<24> line;
+            if(idx == kRowMode)
+            {
+                line.Append(save_mode_ ? " Mode: SAVE" : " Mode: RECALL");
+            }
+            else if(idx >= kRowScene0 && idx <= kRowScene3)
+            {
+                const size_t slot   = static_cast<size_t>(idx - kRowScene0);
+                const bool   active = state_.scene_deck && state_.scene_deck->GetActiveIndex() == slot;
+                const bool   valid  = state_.scene_deck && state_.scene_deck->IsSlotValid(slot);
+                line.Append(active ? "*" : " ");
+                line.Append("Scene ");
+                line.AppendInt(static_cast<int>(slot + 1));
+                line.Append(valid ? " [OK]" : " [--]");
+            }
+            else if(idx == kRowGateAdv)
+            {
+                const bool on = state_.scene_deck && state_.scene_deck->IsGateAdvanceEnabled();
+                line.Append(on ? " G2 Adv: ON" : " G2 Adv: OFF");
+            }
+            else if(idx == kRowBpm)
+            {
+                const int bpm = state_.sidecars
+                                    ? static_cast<int>(state_.sidecars->GetBpm() + 0.5f)
+                                    : 120;
+                line.Append(editing_ && sel ? ">BPM: " : " BPM: ");
+                line.AppendInt(bpm);
+            }
+            else if(idx >= kRowLfo0 && idx <= kRowLfo3)
+            {
+                const size_t c   = static_cast<size_t>(idx - kRowLfo0);
+                const int    pct = state_.sidecars
+                                    ? static_cast<int>(state_.sidecars->GetCtrlModDepth(c) * 100.0f
+                                                       + (state_.sidecars->GetCtrlModDepth(c) >= 0.0f
+                                                              ? 0.5f
+                                                              : -0.5f))
+                                    : 0;
+                line.Append(editing_ && sel ? ">LFO>C" : " LFO>C");
+                line.AppendInt(static_cast<int>(c + 1));
+                line.Append(": ");
+                if(pct > 0)
+                    line.Append("+");
+                line.AppendInt(pct);
+                line.Append("%");
+            }
+            else
+            {
+                line.Append(" [Back]");
+            }
+
+            display.SetCursor(2, y);
+            display.WriteString(line.Cstr(), Font_6x8, !sel);
+        }
+    }
+
+  private:
+    static constexpr int kRowMode    = 0;
+    static constexpr int kRowScene0  = 1;
+    static constexpr int kRowScene3  = 4;
+    static constexpr int kRowGateAdv = 5;
+    static constexpr int kRowBpm     = 6;
+    static constexpr int kRowLfo0    = 7;
+    static constexpr int kRowLfo3    = 10;
+    static constexpr int kRowBack    = 11;
+    static constexpr int kTotalRows  = 12;
+
+    RuntimeUiState& state_;
+    int             cursor_;
+    bool            save_mode_;
+    bool            editing_;
+};
+
 class BrowserPage : public daisy::UiPage
 {
   public:
-    explicit BrowserPage(RuntimeUiState& state) : state_(state), cursor_(0) {}
+    BrowserPage(RuntimeUiState& state, SceneSidecarPage& scene_page)
+    : state_(state), scene_page_(scene_page), cursor_(0)
+    {
+    }
 
     void OnShow() override
     {
@@ -169,10 +362,15 @@ class BrowserPage : public daisy::UiPage
         }
         else if(cursor_ == num_applets + 1)
         {
+            if(GetParentUI())
+                GetParentUI()->OpenPage(scene_page_);
+        }
+        else if(cursor_ == num_applets + 2)
+        {
             state_.requested_rescan = true;
             cursor_                 = 0;
         }
-        else if(cursor_ == num_applets + 2)
+        else if(cursor_ == num_applets + 3)
         {
             state_.requested_save_default = true;
             Close();
@@ -234,9 +432,13 @@ class BrowserPage : public daisy::UiPage
             }
             else if(idx == num_applets + 1)
             {
-                line.Append(" [Rescan SD]");
+                line.Append(" [Scenes & Mod]");
             }
             else if(idx == num_applets + 2)
+            {
+                line.Append(" [Rescan SD]");
+            }
+            else if(idx == num_applets + 3)
             {
                 line.Append(" [Save Default]");
             }
@@ -251,10 +453,11 @@ class BrowserPage : public daisy::UiPage
     }
 
   private:
-    int TotalItems() const { return static_cast<int>(state_.loader->GetCount()) + 4; }
+    int TotalItems() const { return static_cast<int>(state_.loader->GetCount()) + 5; }
 
-    RuntimeUiState& state_;
-    int             cursor_;
+    RuntimeUiState&   state_;
+    SceneSidecarPage& scene_page_;
+    int               cursor_;
 };
 
 class HudPage : public daisy::UiPage
