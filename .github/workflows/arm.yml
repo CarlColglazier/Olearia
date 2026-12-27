@@ -27,6 +27,8 @@ jobs:
       run: make test-host
     - name: Run native simulator and .olr verification tests
       run: make sim
+    - name: Audit rendered simulator WAV outputs
+      run: make sim-wav
     - name: Archive Host OS and .olr applets
       uses: actions/upload-artifact@v4
       with:
