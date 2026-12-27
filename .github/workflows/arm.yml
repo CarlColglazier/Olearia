@@ -19,10 +19,16 @@ jobs:
         release: '13.3.Rel1'
     - name: Build libraries
       run: make libs
-    - name: Build firmware
+    - name: Build Host OS firmware
       run: make -j
-    - name: Archive
+    - name: Build standalone .olr applets
+      run: make applets
+    - name: Run native simulator and .olr verification tests
+      run: make sim
+    - name: Archive Host OS and .olr applets
       uses: actions/upload-artifact@v4
       with:
-        name: olearia.bin
-        path: build/olearia.bin
+        name: olearia-release
+        path: |
+          build/olearia.bin
+          build/applets/*.olr

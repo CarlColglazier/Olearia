@@ -1,42 +1,291 @@
-#include "daisy_patch.h"
-#include "daisysp.h"
-#include "util/CpuLoadMeter.h"
+#include <cmath>
+#include <cstdint>
+#include <cstring>
 
-#include "Applet.hpp"
+#include "daisy_patch.h"
+#include "stm32h7xx.h"
+#include "util/CpuLoadMeter.h"
+#include "util/scopedirqblocker.h"
+
+#include "olearia_sdk.h"
+#include "olearia_applet.hpp"
 #include "UIHardware.h"
-#include "applets/NoiseApplet.hpp"
-#include "applets/ReverbApplet.hpp"
+#include "host/AppletLoader.hpp"
+#include "host/BuiltinReverb.hpp"
+#include "host/CrashGuard.hpp"
+#include "host/LivingTape.hpp"
+#include "host/MpuGuard.hpp"
+#include "host/OleariaUi.hpp"
+#include "host/QspiSettings.hpp"
+#include "host/SdramArena.hpp"
+
+#define OLEARIA_ITCM_TEXT __attribute__((section(".itcmram_text")))
 
 using namespace daisy;
 
 namespace
 {
 
-constexpr uint32_t kOledUpdateRateMs    = 50;    // 20 Hz
-constexpr uint32_t kScreenSaverTimeOut  = 30000; // 30 seconds
-constexpr int      kNumMainMenuItems    = 1;
-constexpr int      kNumApplets          = 2;
+constexpr size_t   kAudioBlockSize   = 16;
+constexpr uint32_t kOledUpdateRateMs = 50; // 20 Hz
+constexpr uint32_t kFadeBlocks       = 45; // ~15 ms @ 3 kHz block rate
+constexpr uint32_t kHealthyUptimeMs  = 5000;
 
-DaisyPatch        patch;
-UI                ui;
-UiEventQueue      eventQueue;
-FullScreenItemMenu mainMenu;
-CpuLoadMeter      cpuLoad;
+enum class AudioRunState : uint8_t
+{
+    PAUSED = 0,
+    FADING_IN,
+    RUNNING,
+    FADING_OUT,
+};
 
-// Reverb delay memory in SDRAM (exact size required by torus::Reverb)
-uint16_t DSY_SDRAM_BSS reverb_mem[torus::Reverb::kBufferSize];
+DaisyPatch   patch;
+UI           ui;
+UiEventQueue eventQueue;
+CpuLoadMeter cpuLoad;
 
-// Applets
-olearia::ReverbApplet reverbApplet(reverb_mem);
-olearia::NoiseApplet  noiseApplet;
+// Complete 64 MiB SDRAM map starting at 0xC0000000:
+//   [0xC0000000..0xC17FFFFF] 24 MiB Living Tape (MPU RO during applet)
+//   [0xC1800000..0xC1FFFFFF]  8 MiB Host Hot Bank (.olr cache)
+//   [0xC2000000..0xC3FFFFFF] 32 MiB Per-Applet Scratch Arena
+struct alignas(32) SdramPartition
+{
+    alignas(32) uint8_t living_tape_raw[olearia::SdramMap::kLivingTapeBytes];
+    alignas(32) uint8_t hot_bank[olearia::SdramMap::kHotBankBytes];
+    alignas(32) uint8_t scratch_arena[olearia::SdramMap::kScratchArenaBytes];
+};
+static_assert(sizeof(SdramPartition) == olearia::SdramMap::kTotalBytes,
+              "SdramPartition must occupy exact 64 MiB");
 
-olearia::Applet* applets[kNumApplets] = {&reverbApplet, &noiseApplet};
-int              activeAppletIndex    = -1;
+SdramPartition DSY_SDRAM_BSS g_sdram;
 
-// Menus
-AbstractMenu::ItemConfig mainMenuItems[kNumMainMenuItems];
-const char*              algoListValuesString[kNumApplets] = {"Reverb", "Noise"};
-MappedStringListValue    algoListValue(algoListValuesString, kNumApplets, 0);
+olearia::LivingTape     livingTape;
+olearia::SdramArena     sdramArena(g_sdram.scratch_arena, sizeof(g_sdram.scratch_arena));
+olearia::AppletLoader   appletLoader;
+olearia::RuntimeUiState uiState;
+olearia::BrowserPage    browserPage(uiState);
+olearia::HudPage        hudPage(uiState, browserPage);
+
+// Audio-thread synchronization & fade state
+volatile AudioRunState              audioState   = AudioRunState::PAUSED;
+volatile const OleariaAppletHeader* activeApplet = nullptr;
+volatile uint32_t                   fadeCounter  = 0;
+
+// Per-channel CTRL conditioning (single-stage, no double-smoothing!)
+float ctrlSmoothed[OLEARIA_NUM_CTRLS] = {0.5f, 0.5f, 0.5f, 0.5f};
+
+// Host signal telemetry (in_env + in_trig with hysteresis & 10 ms holdoff)
+float    inEnv[OLEARIA_NUM_AUDIO_CH]         = {0.0f, 0.0f, 0.0f, 0.0f};
+uint16_t inTrigHoldoff[OLEARIA_NUM_AUDIO_CH] = {0, 0, 0, 0};
+bool     inTrigArmed[OLEARIA_NUM_AUDIO_CH]   = {true, true, true, true};
+
+// Host output DC blocker state (~5 Hz @ 48 kHz: R = 0.999345)
+float dcPrevIn[OLEARIA_NUM_AUDIO_CH]  = {0.0f, 0.0f, 0.0f, 0.0f};
+float dcPrevOut[OLEARIA_NUM_AUDIO_CH] = {0.0f, 0.0f, 0.0f, 0.0f};
+volatile bool hostGuardrailsEnabled   = true;
+
+// Cross-applet seqlock blackboard
+OleariaBlackboard g_blackboard = {0u, 1u, 261.6256f, 120.0f, 0u, 0u, {0, 0, 0}};
+
+// Calibrated 1V/oct parameters (loaded from QSPI settings)
+float voctScale[OLEARIA_NUM_CTRLS]  = {5.0f, 5.0f, 5.0f, 5.0f};
+float voctOffset[OLEARIA_NUM_CTRLS] = {0.0f, 0.0f, 0.0f, 0.0f};
+
+// Host-managed OLED screensaver
+volatile uint32_t screenSaverTimeOutMs = 30000;
+volatile uint32_t lastUiActivityMs     = 0;
+volatile bool     screenSaverActive    = false;
+bool              swallowNextRelease   = false;
+bool              safePassthroughMode  = false;
+
+// ---- OleariaHostApi C callbacks ----
+
+void* HostSdramAlloc(size_t bytes, size_t align)
+{
+    return sdramArena.Alloc(bytes, align);
+}
+
+void HostOledClear(void)
+{
+    patch.display.Fill(false);
+}
+
+void HostOledPixel(int x, int y, bool on)
+{
+    if(x < 0 || x >= OLEARIA_OLED_WIDTH || y < 0 || y >= OLEARIA_OLED_HEIGHT)
+        return;
+    patch.display.DrawPixel(static_cast<uint_fast8_t>(x),
+                            static_cast<uint_fast8_t>(y),
+                            on);
+}
+
+void HostOledLine(int x1, int y1, int x2, int y2, bool on)
+{
+    auto clamp_x = [](int v) -> uint_fast8_t {
+        if(v < 0)
+            return 0;
+        if(v >= OLEARIA_OLED_WIDTH)
+            return OLEARIA_OLED_WIDTH - 1;
+        return static_cast<uint_fast8_t>(v);
+    };
+    auto clamp_y = [](int v) -> uint_fast8_t {
+        if(v < 0)
+            return 0;
+        if(v >= OLEARIA_OLED_HEIGHT)
+            return OLEARIA_OLED_HEIGHT - 1;
+        return static_cast<uint_fast8_t>(v);
+    };
+    patch.display.DrawLine(clamp_x(x1), clamp_y(y1), clamp_x(x2), clamp_y(y2), on);
+}
+
+void HostOledRect(int x, int y, int w, int h, bool on, bool fill)
+{
+    if(w <= 0 || h <= 0)
+        return;
+    int x2 = x + w - 1;
+    int y2 = y + h - 1;
+    if(x < 0)
+        x = 0;
+    if(y < 0)
+        y = 0;
+    if(x2 >= OLEARIA_OLED_WIDTH)
+        x2 = OLEARIA_OLED_WIDTH - 1;
+    if(y2 >= OLEARIA_OLED_HEIGHT)
+        y2 = OLEARIA_OLED_HEIGHT - 1;
+    if(x > x2 || y > y2)
+        return;
+    patch.display.DrawRect(static_cast<uint_fast8_t>(x),
+                           static_cast<uint_fast8_t>(y),
+                           static_cast<uint_fast8_t>(x2),
+                           static_cast<uint_fast8_t>(y2),
+                           on,
+                           fill);
+}
+
+void HostOledText(int x, int y, const char* str, int font_size, bool on)
+{
+    if(!str || x < 0 || y < 0 || x >= OLEARIA_OLED_WIDTH || y >= OLEARIA_OLED_HEIGHT)
+        return;
+    const FontDef* font = &Font_6x8;
+    if(font_size == OLEARIA_FONT_MEDIUM)
+        font = &Font_7x10;
+    else if(font_size == OLEARIA_FONT_LARGE)
+        font = &Font_11x18;
+    patch.display.SetCursor(static_cast<uint16_t>(x), static_cast<uint16_t>(y));
+    patch.display.WriteString(str, *font, on);
+}
+
+float HostGetCpuLoad(void)
+{
+    return cpuLoad.GetAvgCpuLoad();
+}
+
+uint32_t HostGetTimeMs(void)
+{
+    return System::GetNow();
+}
+
+bool HostGetLivingTape(OleariaLivingTapeInfo* out_info)
+{
+    return livingTape.GetInfo(out_info);
+}
+
+size_t HostLoadFile(const char* path, void* dst, size_t max_bytes)
+{
+    return appletLoader.LoadFileMainLoop(path, dst, max_bytes);
+}
+
+float HostVoctToHz(float norm01)
+{
+    // Default C1 (32.7032 Hz) at 0V, 5V span -> C6 (1046.50 Hz)
+    const float volts = norm01 * voctScale[0] + voctOffset[0];
+    return 32.70319566f * powf(2.0f, volts);
+}
+
+bool HostReadBlackboard(OleariaBlackboard* out_bb)
+{
+    if(!out_bb)
+        return false;
+    for(int attempt = 0; attempt < 4; attempt++)
+    {
+        const uint32_t s1 = g_blackboard.seq;
+        __DMB();
+        if(s1 & 1u)
+            continue;
+        OleariaBlackboard tmp = g_blackboard;
+        __DMB();
+        if(g_blackboard.seq == s1)
+        {
+            *out_bb = tmp;
+            return tmp.valid != 0u;
+        }
+    }
+    return false;
+}
+
+void HostWriteBlackboard(const OleariaBlackboard* bb)
+{
+    if(!bb)
+        return;
+    ScopedIrqBlocker lock;
+    g_blackboard.seq = (g_blackboard.seq + 1u) | 1u;
+    __DMB();
+    g_blackboard.schema_version = bb->schema_version;
+    g_blackboard.root_hz        = bb->root_hz;
+    g_blackboard.bpm            = bb->bpm;
+    g_blackboard.scale_hash     = bb->scale_hash;
+    g_blackboard.valid          = bb->valid;
+    __DMB();
+    g_blackboard.seq = g_blackboard.seq + 1u;
+}
+
+OleariaHostApi hostApi;
+
+void InitHostApi(float sample_rate)
+{
+    std::memset(&hostApi, 0, sizeof(hostApi));
+    hostApi.abi_version      = OLEARIA_ABI_VERSION;
+    hostApi.sample_rate      = sample_rate;
+    hostApi.max_block_size   = OLEARIA_MAX_BLOCK_SIZE;
+    hostApi.sdram_alloc      = &HostSdramAlloc;
+    hostApi.oled_clear       = &HostOledClear;
+    hostApi.oled_pixel       = &HostOledPixel;
+    hostApi.oled_line        = &HostOledLine;
+    hostApi.oled_rect        = &HostOledRect;
+    hostApi.oled_text        = &HostOledText;
+    hostApi.get_cpu_load     = &HostGetCpuLoad;
+    hostApi.get_time_ms      = &HostGetTimeMs;
+    hostApi.get_living_tape  = &HostGetLivingTape;
+    hostApi.load_file        = &HostLoadFile;
+    hostApi.voct_to_hz       = &HostVoctToHz;
+    hostApi.read_blackboard  = &HostReadBlackboard;
+    hostApi.write_blackboard = &HostWriteBlackboard;
+}
+
+void ConfigureIrqPriorities()
+{
+    // Audio SAI1/SAI2 DMA streams: highest real-time priority (1, 0)
+    HAL_NVIC_SetPriority(DMA1_Stream0_IRQn, 1, 0);
+    HAL_NVIC_SetPriority(DMA1_Stream1_IRQn, 1, 0);
+    HAL_NVIC_SetPriority(DMA1_Stream3_IRQn, 1, 0);
+    HAL_NVIC_SetPriority(DMA1_Stream4_IRQn, 1, 0);
+
+    // ADC1 DMA: (2, 0)
+    HAL_NVIC_SetPriority(DMA1_Stream2_IRQn, 2, 0);
+
+    // UART MIDI DMA / IRQ: (3, 0)
+    HAL_NVIC_SetPriority(DMA1_Stream5_IRQn, 3, 0);
+    HAL_NVIC_SetPriority(DMA2_Stream4_IRQn, 3, 0);
+    HAL_NVIC_SetPriority(USART1_IRQn, 3, 0);
+
+    // SPI OLED DMA / IRQ: (4, 0)
+    HAL_NVIC_SetPriority(DMA2_Stream2_IRQn, 4, 0);
+    HAL_NVIC_SetPriority(DMA2_Stream3_IRQn, 4, 0);
+    HAL_NVIC_SetPriority(SPI1_IRQn, 4, 0);
+
+    // SDMMC1: (5, 0) — never preempts the 0.33 ms audio ISR
+    HAL_NVIC_SetPriority(SDMMC1_IRQn, 5, 0);
+}
 
 void InitUi()
 {
@@ -49,9 +298,13 @@ void InitUi()
     oledDisplayDescriptor.handle_            = &patch.display;
     oledDisplayDescriptor.updateRateMs_      = kOledUpdateRateMs;
     oledDisplayDescriptor.screenSaverOn      = false;
-    oledDisplayDescriptor.screenSaverTimeOut = kScreenSaverTimeOut;
+    oledDisplayDescriptor.screenSaverTimeOut = 0; // managed by host loop
     oledDisplayDescriptor.clearFunction_     = &ClearCanvas;
     oledDisplayDescriptor.flushFunction_     = &FlushCanvas;
+
+    lastUiActivityMs   = System::GetNow();
+    screenSaverActive  = false;
+    swallowNextRelease = false;
 
     ui.Init(eventQueue,
             specialControlIds,
@@ -59,75 +312,558 @@ void InitUi()
             canvasOledDisplay);
 }
 
-void InitUiPages()
+OLEARIA_ITCM_TEXT void GenerateUiEvents()
 {
-    mainMenuItems[0].type                            = AbstractMenu::ItemType::valueItem;
-    mainMenuItems[0].text                            = "Algorithm";
-    mainMenuItems[0].asMappedValueItem.valueToModify = &algoListValue;
-    mainMenu.Init(mainMenuItems, kNumMainMenuItems);
-}
+    const bool    pressed    = patch.encoder.RisingEdge();
+    const bool    released   = patch.encoder.FallingEdge();
+    const int32_t increments = patch.encoder.Increment();
 
-void GenerateUiEvents()
-{
-    if(patch.encoder.RisingEdge())
+    if(pressed || increments != 0)
+    {
+        lastUiActivityMs = System::GetNow();
+        if(screenSaverActive)
+        {
+            screenSaverActive = false;
+            if(pressed)
+                swallowNextRelease = true;
+            return;
+        }
+    }
+
+    if(pressed)
         eventQueue.AddButtonPressed(bttnEncoder, 1);
 
-    if(patch.encoder.FallingEdge())
-        eventQueue.AddButtonReleased(bttnEncoder);
+    if(released)
+    {
+        if(swallowNextRelease)
+            swallowNextRelease = false;
+        else if(!screenSaverActive)
+            eventQueue.AddButtonReleased(bttnEncoder);
+    }
 
-    const auto increments = patch.encoder.Increment();
     if(increments != 0)
         eventQueue.AddEncoderTurned(encoderMain, increments, 12);
 }
 
-void AudioCallback(AudioHandle::InputBuffer  in,
-                   AudioHandle::OutputBuffer out,
-                   size_t                    size)
+OLEARIA_ITCM_TEXT inline float Clamp01(float x)
 {
-    cpuLoad.OnBlockStart();
+    if(x < 0.0f)
+        return 0.0f;
+    if(x > 1.0f)
+        return 1.0f;
+    return x;
+}
 
-    patch.ProcessAllControls();
-    GenerateUiEvents();
+/** Simultaneous dual-channel 12-bit DAC write (zero skew, single 32-bit register store). */
+OLEARIA_ITCM_TEXT inline void WriteDualDacFast(float cv0, float cv1)
+{
+    const uint32_t d1 = static_cast<uint32_t>(Clamp01(cv0) * 4095.0f);
+    const uint32_t d2 = static_cast<uint32_t>(Clamp01(cv1) * 4095.0f);
+    DAC1->DHR12RD     = (d2 << 16u) | d1;
+}
 
-    int selected = algoListValue.GetIndex();
-    if(selected < 0 || selected >= kNumApplets)
-        selected = 0;
-
-    if(selected != activeAppletIndex)
+void PauseAudioForSwap()
+{
+    bool wait_needed = false;
     {
-        activeAppletIndex = selected;
-        applets[activeAppletIndex]->OnSelect();
+        ScopedIrqBlocker lock;
+        if(audioState == AudioRunState::RUNNING || audioState == AudioRunState::FADING_IN)
+        {
+            if(audioState == AudioRunState::FADING_IN)
+            {
+                const uint32_t c = fadeCounter;
+                fadeCounter      = (c < kFadeBlocks) ? (kFadeBlocks - c) : 0;
+            }
+            else
+            {
+                fadeCounter = 0;
+            }
+            audioState  = AudioRunState::FADING_OUT;
+            wait_needed = true;
+        }
     }
 
-    applets[activeAppletIndex]->ProcessAudio(patch, in, out, size);
+    if(wait_needed)
+    {
+        uint32_t timeout_ms = 0;
+        while(audioState != AudioRunState::PAUSED && timeout_ms < 100)
+        {
+            patch.DelayMs(1);
+            timeout_ms++;
+        }
+        ScopedIrqBlocker lock;
+        audioState = AudioRunState::PAUSED;
+    }
+}
+
+void ResumeAudioAfterSwap()
+{
+    ScopedIrqBlocker lock;
+    fadeCounter = 0;
+    audioState  = AudioRunState::FADING_IN;
+}
+
+void ResetAudioGuardrailState()
+{
+    for(size_t ch = 0; ch < OLEARIA_NUM_AUDIO_CH; ch++)
+    {
+        dcPrevIn[ch]  = 0.0f;
+        dcPrevOut[ch] = 0.0f;
+    }
+}
+
+bool SwitchToApplet(size_t index, bool show_toast)
+{
+    PauseAudioForSwap();
+
+    // Teardown previous applet inside CrashGuard scope
+    const OleariaAppletHeader* prev = const_cast<const OleariaAppletHeader*>(activeApplet);
+    if(prev && prev->deinit)
+    {
+        olearia::CrashGuard::AppletCallScope scope;
+        prev->deinit();
+    }
+    activeApplet          = nullptr;
+    uiState.active_header = nullptr;
+    ResetAudioGuardrailState();
+
+    const OleariaAppletHeader* loaded = nullptr;
+    if(safePassthroughMode && index == 0)
+    {
+        loaded = olearia::SafePassthrough::GetHeader();
+        loaded->init(&hostApi);
+        uiState.active_index = 0;
+    }
+    else
+    {
+        char err_buf[32] = {0};
+        loaded = appletLoader.Load(index, sdramArena, &hostApi, err_buf, sizeof(err_buf));
+        if(!loaded)
+        {
+            loaded               = appletLoader.Load(0, sdramArena, &hostApi, nullptr, 0);
+            uiState.active_index = 0;
+            if(show_toast)
+            {
+                uiState.ShowToast(err_buf[0] ? err_buf : "Load failed");
+            }
+        }
+        else
+        {
+            safePassthroughMode  = false;
+            uiState.active_index = static_cast<int>(index);
+            if(show_toast)
+            {
+                uiState.ShowToast(loaded->meta.name, 1500);
+            }
+        }
+    }
+
+    activeApplet          = loaded;
+    uiState.active_header = loaded;
+    ResumeAudioAfterSwap();
+    return loaded != nullptr;
+}
+
+OLEARIA_ITCM_TEXT void AudioCallback(AudioHandle::InputBuffer  in,
+                                     AudioHandle::OutputBuffer out,
+                                     size_t                    size)
+{
+#if defined(__FPU_PRESENT) && (__FPU_PRESENT == 1U)
+    // Ensure Flush-to-Zero (FZ) and Default-NaN (DN) are active in audio ISR
+    __set_FPSCR(__get_FPSCR() | (1u << 24) | (1u << 25));
+#endif
+    cpuLoad.OnBlockStart();
+
+    // Debounce encoder (we read raw ADC directly below to avoid double-smoothing!)
+    patch.ProcessDigitalControls();
+    GenerateUiEvents();
+
+    const AudioRunState        st  = audioState;
+    const OleariaAppletHeader* app = const_cast<const OleariaAppletHeader*>(activeApplet);
+
+    // Per-channel CTRL 1..4 conditioning (eliminates libDaisy + host double-smoothing)
+    float ctrl_norm[OLEARIA_NUM_CTRLS];
+    float ctrl_val[OLEARIA_NUM_CTRLS];
+    for(int i = 0; i < OLEARIA_NUM_CTRLS; i++)
+    {
+        // Daisy Patch CTRL hardware is inverted (flip = true)
+        const float   raw_adc = Clamp01(1.0f - patch.controls[i].GetRawFloat());
+        const uint8_t mode    = app ? app->meta.params[i].mode : OLEARIA_CTRL_SMOOTH;
+
+        if(mode == OLEARIA_CTRL_RAW_CV || mode == OLEARIA_CTRL_1VOCT)
+        {
+            ctrl_norm[i]    = raw_adc;
+            ctrlSmoothed[i] = raw_adc;
+        }
+        else
+        {
+            // Single-stage 1-pole LPF (~1.3 ms @ 3 kHz block rate)
+            ctrlSmoothed[i] += 0.25f * (raw_adc - ctrlSmoothed[i]);
+            ctrl_norm[i] = ctrlSmoothed[i];
+        }
+
+        ctrl_val[i] = app ? olearia_sdk::MapParamValue(app->meta.params[i], ctrl_norm[i])
+                          : ctrl_norm[i];
+
+        uiState.ctrl_values[i] = ctrl_norm[i];
+        uiState.ctrl_mapped[i] = ctrl_val[i];
+    }
+
+    const bool g0_state = patch.gate_input[DaisyPatch::GATE_IN_1].State();
+    const bool g1_state = patch.gate_input[DaisyPatch::GATE_IN_2].State();
+    const bool g0_trig  = patch.gate_input[DaisyPatch::GATE_IN_1].Trig();
+    const bool g1_trig  = patch.gate_input[DaisyPatch::GATE_IN_2].Trig();
+    uiState.gate_in[0]  = g0_state;
+    uiState.gate_in[1]  = g1_state;
+
+    // Host signal telemetry: per-channel linear peak follower & transient trigger
+    uint8_t in_trig[OLEARIA_NUM_AUDIO_CH] = {0, 0, 0, 0};
+    for(size_t ch = 0; ch < OLEARIA_NUM_AUDIO_CH; ch++)
+    {
+        float pk = 0.0f;
+        for(size_t i = 0; i < size; i++)
+        {
+            const float a = fabsf(in[ch][i]);
+            if(a > pk)
+                pk = a;
+        }
+        const float target = Clamp01(pk);
+        // ~1 ms attack (0.30 @ 3 kHz), ~50 ms release (0.0066 @ 3 kHz)
+        const float coeff = (target > inEnv[ch]) ? 0.30f : 0.0066f;
+        inEnv[ch] += coeff * (target - inEnv[ch]);
+        uiState.in_env[ch] = inEnv[ch];
+
+        if(inTrigHoldoff[ch] > 0)
+        {
+            inTrigHoldoff[ch]--;
+        }
+        else if(inTrigArmed[ch] && target > 0.20f)
+        {
+            in_trig[ch]       = 1u;
+            inTrigArmed[ch]   = false;
+            inTrigHoldoff[ch] = 30; // 10 ms @ 3 kHz
+        }
+        else if(!inTrigArmed[ch] && target < 0.08f)
+        {
+            inTrigArmed[ch] = true;
+        }
+    }
+
+    if(st == AudioRunState::PAUSED || !app || !app->process)
+    {
+        for(size_t ch = 0; ch < OLEARIA_NUM_AUDIO_CH; ch++)
+        {
+            for(size_t i = 0; i < size; i++)
+                out[ch][i] = 0.0f;
+        }
+        WriteDualDacFast(0.0f, 0.0f);
+        patch.gate_output.Write(false);
+        uiState.gate_out = false;
+        cpuLoad.OnBlockEnd();
+        return;
+    }
+
+    // Pre-clear outputs so stereo/partial applets never leak stale DMA buffer audio
+    for(size_t ch = 0; ch < OLEARIA_NUM_AUDIO_CH; ch++)
+    {
+        for(size_t i = 0; i < size; i++)
+            out[ch][i] = 0.0f;
+    }
+
+    OleariaAudioFrame frame;
+    frame.in           = in;
+    frame.out          = out;
+    frame.size         = size;
+    for(int i = 0; i < OLEARIA_NUM_CTRLS; i++)
+    {
+        frame.ctrl[i]     = ctrl_norm[i];
+        frame.ctrl_val[i] = ctrl_val[i];
+    }
+    for(int ch = 0; ch < OLEARIA_NUM_AUDIO_CH; ch++)
+    {
+        frame.in_env[ch]  = inEnv[ch];
+        frame.in_trig[ch] = in_trig[ch];
+    }
+    frame.gate_in[0]         = g0_state ? 1u : 0u;
+    frame.gate_in[1]         = g1_state ? 1u : 0u;
+    frame.gate_trig[0]       = g0_trig ? 1u : 0u;
+    frame.gate_trig[1]       = g1_trig ? 1u : 0u;
+    frame.clock.bpm          = 120.0f;
+    frame.clock.phase        = 0.0f;
+    frame.clock.running      = 0u;
+    frame.clock.tick_quarter = 0u;
+    frame.clock.tick_16th    = 0u;
+    frame.clock.reset_trig   = 0u;
+    frame.midi_events        = nullptr;
+    frame.midi_count         = 0u;
+    frame.cv_out[0]          = 0.0f;
+    frame.cv_out[1]          = 0.0f;
+    frame.gate_out           = 0u;
+    frame._pad[0]            = 0u;
+    frame._pad[1]            = 0u;
+    frame._pad[2]            = 0u;
+
+    {
+        olearia::CrashGuard::AppletCallScope scope;
+        app->process(&frame);
+    }
+
+    // Post-process audio safety guardrails (NaN scrub + ~5 Hz DC blocker + fast soft-clip)
+    const bool use_guardrails
+        = hostGuardrailsEnabled && ((app->meta.applet_flags & OLEARIA_FLAG_DISABLE_GUARDRAILS) == 0u);
+    if(use_guardrails)
+    {
+        constexpr float kDcR = 0.999345f; // ~5 Hz HPF @ 48 kHz
+        for(size_t ch = 0; ch < OLEARIA_NUM_AUDIO_CH; ch++)
+        {
+            float px = dcPrevIn[ch];
+            float py = dcPrevOut[ch];
+            for(size_t i = 0; i < size; i++)
+            {
+                float x = out[ch][i];
+                if(!std::isfinite(x))
+                    x = 0.0f;
+                const float y = x - px + kDcR * py;
+                px            = x;
+                py            = y;
+                // Fast rational soft-clipper (avoids tanhf in 0.33 ms ISR, unity gain near 0)
+                const float ax = fabsf(y);
+                out[ch][i]     = (ax > 0.75f) ? (y / (1.0f + 0.25f * (ax - 0.75f))) : y;
+            }
+            dcPrevIn[ch]  = px;
+            dcPrevOut[ch] = py;
+        }
+    }
+    else
+    {
+        // Always scrub NaN/Inf even when DC/clipper guardrails are bypassed
+        for(size_t ch = 0; ch < OLEARIA_NUM_AUDIO_CH; ch++)
+        {
+            for(size_t i = 0; i < size; i++)
+            {
+                if(!std::isfinite(out[ch][i]))
+                    out[ch][i] = 0.0f;
+            }
+        }
+    }
+
+    // Record post-guardrail, pre-fade audio into MPU-protected Living Tape
+    livingTape.RecordBlockIsr(in, out, size);
+
+    // Apply click-free fade envelope during applet swaps
+    float gain = 1.0f;
+    if(st == AudioRunState::FADING_OUT)
+    {
+        if(fadeCounter >= kFadeBlocks)
+        {
+            gain       = 0.0f;
+            audioState = AudioRunState::PAUSED;
+        }
+        else
+        {
+            gain = 1.0f - (static_cast<float>(fadeCounter) / static_cast<float>(kFadeBlocks));
+            fadeCounter++;
+        }
+    }
+    else if(st == AudioRunState::FADING_IN)
+    {
+        if(fadeCounter >= kFadeBlocks)
+        {
+            gain       = 1.0f;
+            audioState = AudioRunState::RUNNING;
+        }
+        else
+        {
+            gain = static_cast<float>(fadeCounter) / static_cast<float>(kFadeBlocks);
+            fadeCounter++;
+        }
+    }
+
+    if(gain < 1.0f)
+    {
+        for(size_t ch = 0; ch < OLEARIA_NUM_AUDIO_CH; ch++)
+        {
+            for(size_t i = 0; i < size; i++)
+                out[ch][i] *= gain;
+        }
+    }
+
+    // Simultaneous 12-bit CV OUT 1/2 write + GATE OUT
+    WriteDualDacFast(frame.cv_out[0], frame.cv_out[1]);
+    const bool gate_hi = (frame.gate_out != 0u);
+    patch.gate_output.Write(gate_hi);
+    uiState.gate_out = gate_hi;
 
     cpuLoad.OnBlockEnd();
+    uiState.cpu_load = cpuLoad.GetAvgCpuLoad();
 }
 
 } // namespace
 
+extern "C" {
+extern uint8_t _saxisram_bss[];
+extern uint8_t _eaxisram_bss[];
+extern uint8_t _siitcm[];
+extern uint8_t _sitcm[];
+extern uint8_t _eitcm[];
+}
+
 int main(void)
 {
-    patch.Init();
-    patch.SetAudioBlockSize(olearia::kAudioBlockSize);
+    // 1. Copy 0-wait-state .itcmram_text into ITCMRAM (0x00000000) before any hot-path calls
+    const size_t itcm_len = static_cast<size_t>(_eitcm - _sitcm);
+    if(itcm_len > 0)
+    {
+        std::memcpy(_sitcm, _siitcm, itcm_len);
+        __DSB();
+        __ISB();
+    }
+
+    // 2. Zero Host .axisram_bss (Reset_Handler only zeroes DTCM .bss)
+    std::memset(_saxisram_bss, 0, static_cast<size_t>(_eaxisram_bss - _saxisram_bss));
+
+    // 3. Boost STM32H750 to 480 MHz
+    patch.Init(true);
+#if defined(__FPU_PRESENT) && (__FPU_PRESENT == 1U)
+    // Default exception FP context to Flush-to-Zero (FZ) and Default-NaN (DN)
+    FPU->FPDSCR |= FPU_FPDSCR_FZ_Msk | FPU_FPDSCR_DN_Msk;
+#endif
+
+    // 4. Enable hardware MPU isolation (RO Applet Code, XN RAM_D2, RO Living Tape, DTCM Stack Guard)
+    olearia::MpuGuard::Init();
+
+    // 5. Explicitly initialize BACKUP_SRAM, enable Mem/Bus/UsageFault, check prior crash
+    char       crashed_name[32] = {0};
+    const bool did_crash        = olearia::CrashGuard::InitAndCheckCrash(
+        crashed_name, sizeof(crashed_name), &safePassthroughMode);
+
+    // 6. Initialize DAC channels once via HAL so ISR can update DAC1->DHR12RD atomically
+    patch.seed.dac.WriteValue(DacHandle::Channel::ONE, 0);
+    patch.seed.dac.WriteValue(DacHandle::Channel::TWO, 0);
+
+    patch.SetAudioBlockSize(kAudioBlockSize);
+    ConfigureIrqPriorities();
 
     const float sample_rate = patch.AudioSampleRate();
-    cpuLoad.Init(sample_rate, olearia::kAudioBlockSize);
+    cpuLoad.Init(sample_rate, kAudioBlockSize);
+    InitHostApi(sample_rate);
 
-    for(int i = 0; i < kNumApplets; i++)
+    // 7. Load power-loss atomic A/B QSPI settings (with D-Cache invalidation & CRC-32)
+    olearia::QspiSettingsStore settings(patch.seed.qspi);
+    settings.Init();
+    screenSaverTimeOutMs  = settings.Data().screensaver_timeout_ms;
+    hostGuardrailsEnabled = (settings.Data().guardrails_enabled != 0u);
+    for(int i = 0; i < OLEARIA_NUM_CTRLS; i++)
     {
-        applets[i]->Init(sample_rate);
+        voctScale[i]  = settings.Data().voct_scale[i];
+        voctOffset[i] = settings.Data().voct_offset[i];
+    }
+
+    // 8. Initialize 24 MiB Living Tape & 8 MiB SDRAM Hot Bank
+    livingTape.Init(reinterpret_cast<olearia::LivingTape::Storage*>(g_sdram.living_tape_raw),
+                    settings.Data().tape_ch_mode);
+    appletLoader.SetHotBank(g_sdram.hot_bank, sizeof(g_sdram.hot_bank));
+
+    uiState.host_api    = &hostApi;
+    uiState.loader      = &appletLoader;
+    uiState.living_tape = &livingTape;
+
+    // 9. Mount MicroSD (if present) and scan /applets/*.olr
+    appletLoader.InitAndScan();
+
+    // 10. Decide initial applet (fall back to built-in or Safe Thru after crash)
+    size_t initial_idx = 0;
+    if(!did_crash)
+    {
+        const int saved_idx = appletLoader.FindByFilename(settings.Data().default_applet);
+        if(saved_idx >= 0)
+            initial_idx = static_cast<size_t>(saved_idx);
     }
 
     InitUi();
-    InitUiPages();
-    ui.OpenPage(mainMenu);
+    ui.OpenPage(hudPage);
 
     patch.StartAdc();
     patch.StartAudio(AudioCallback);
 
+    SwitchToApplet(initial_idx, false);
+    if(did_crash)
+    {
+        uiState.ShowToast(safePassthroughMode ? "Safe mode!" : "Crash recovered!", 4000);
+    }
+
+    const uint32_t boot_done_ms      = System::GetNow();
+    bool           cleared_crash_cnt = false;
+
     while(true)
     {
-        ui.Process();
+        // Clear CrashGuard boot-loop counter after 5 s of clean uptime
+        if(!cleared_crash_cnt
+           && static_cast<int32_t>(System::GetNow() - boot_done_ms)
+                  >= static_cast<int32_t>(kHealthyUptimeMs))
+        {
+            olearia::CrashGuard::NotifyHealthyUptime();
+            cleared_crash_cnt = true;
+        }
+
+        if(!screenSaverActive)
+        {
+            bool           enter_sleep = false;
+            const uint32_t timeout     = screenSaverTimeOutMs;
+            if(timeout > 0)
+            {
+                ScopedIrqBlocker lock;
+                if(!screenSaverActive
+                   && static_cast<int32_t>(System::GetNow() - lastUiActivityMs)
+                          >= static_cast<int32_t>(timeout))
+                {
+                    screenSaverActive = true;
+                    enter_sleep       = true;
+                }
+            }
+
+            if(enter_sleep)
+            {
+                patch.display.Fill(false);
+                patch.display.Update();
+            }
+            else
+            {
+                ui.Process();
+            }
+        }
+
+        if(uiState.requested_rescan)
+        {
+            uiState.requested_rescan = false;
+            PauseAudioForSwap();
+            appletLoader.Rescan();
+            ResumeAudioAfterSwap();
+            uiState.ShowToast(appletLoader.IsSdMounted() ? "SD rescanned" : "No SD card");
+        }
+
+        if(uiState.requested_save_default)
+        {
+            uiState.requested_save_default = false;
+            const size_t save_idx
+                = uiState.active_index >= 0 ? static_cast<size_t>(uiState.active_index) : 0;
+            const auto& cur = appletLoader.GetEntry(save_idx);
+            std::strncpy(settings.Data().default_applet,
+                         cur.filename,
+                         sizeof(settings.Data().default_applet) - 1);
+            settings.Data().default_applet[sizeof(settings.Data().default_applet) - 1] = '\0';
+
+            PauseAudioForSwap();
+            const bool saved = settings.Save();
+            ResumeAudioAfterSwap();
+            uiState.ShowToast(saved ? "Saved default!" : "Save failed!");
+        }
+
+        const int req = uiState.requested_applet_index;
+        if(req >= 0)
+        {
+            uiState.requested_applet_index = -1;
+            SwitchToApplet(static_cast<size_t>(req), true);
+        }
     }
 }
