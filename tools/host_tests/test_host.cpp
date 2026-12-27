@@ -13,6 +13,7 @@
 #include "host/QspiSettings.hpp"
 #include "host/SceneDeck.hpp"
 #include "host/SdramArena.hpp"
+#include "host/UsbProtocol.hpp"
 
 namespace
 {
@@ -286,6 +287,70 @@ void TestQspiSettingsStore()
     CHECK(reload3.Data().guardrails_enabled == 1u);
 }
 
+void TestUsbProtocol()
+{
+    uint8_t wire[olearia::UsbProto::kMaxFrame];
+    uint8_t payload[12] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12};
+
+    // Encode/decode round-trip with leading garbage bytes
+    const size_t n = olearia::UsbProto::EncodeFrame(
+        olearia::UsbProto::CMD_PING, 7u, payload, sizeof(payload), wire, sizeof(wire));
+    CHECK(n == 10u + sizeof(payload));
+
+    olearia::UsbProto::FrameDecoder dec;
+    olearia::UsbProto::Frame        out{};
+    CHECK(!dec.FeedByte(0x00u, out));
+    CHECK(!dec.FeedByte(0xFFu, out));
+    bool got = false;
+    for(size_t i = 0; i < n; i++)
+        got = dec.FeedByte(wire[i], out) || got;
+    CHECK(got);
+    CHECK(out.cmd == olearia::UsbProto::CMD_PING && out.seq == 7u && out.len == sizeof(payload));
+    CHECK(std::memcmp(out.payload, payload, sizeof(payload)) == 0);
+
+    // Bad CRC must be rejected
+    wire[n - 1u] ^= 0xFFu;
+    got = false;
+    for(size_t i = 0; i < n; i++)
+        got = dec.FeedByte(wire[i], out) || got;
+    CHECK(!got);
+    CHECK(dec.GetBadCrcCount() == 1u);
+
+    // Chunked .olr upload receiver
+    std::vector<uint8_t> src(1000u);
+    for(size_t i = 0; i < src.size(); i++)
+        src[i] = static_cast<uint8_t>((i * 37u) & 0xFFu);
+    const uint32_t src_crc = olearia::ComputeCrc32(src.data(), src.size());
+
+    std::vector<uint8_t>               dst(2048u, 0);
+    olearia::UsbProto::HotUploadReceiver rx(dst.data(), dst.size());
+
+    olearia::UsbProto::Frame f{};
+    f.cmd = olearia::UsbProto::CMD_UPLOAD_BEGIN;
+    f.len = 8u;
+    const uint32_t sz = static_cast<uint32_t>(src.size());
+    std::memcpy(f.payload, &sz, 4u);
+    std::memcpy(f.payload + 4u, &src_crc, 4u);
+    CHECK(rx.HandleCommand(f) == 0u);
+
+    for(size_t off = 0; off < src.size(); off += 300u)
+    {
+        const size_t chunk = (src.size() - off < 300u) ? (src.size() - off) : 300u;
+        const uint32_t o   = static_cast<uint32_t>(off);
+        f.cmd              = olearia::UsbProto::CMD_UPLOAD_CHUNK;
+        f.len              = static_cast<uint16_t>(4u + chunk);
+        std::memcpy(f.payload, &o, 4u);
+        std::memcpy(f.payload + 4u, src.data() + off, chunk);
+        CHECK(rx.HandleCommand(f) == 0u);
+    }
+
+    f.cmd = olearia::UsbProto::CMD_UPLOAD_END;
+    f.len = 0u;
+    CHECK(rx.HandleCommand(f) == 0u);
+    CHECK(rx.IsComplete());
+    CHECK(std::memcmp(dst.data(), src.data(), src.size()) == 0);
+}
+
 } // namespace
 
 int main()
@@ -298,6 +363,7 @@ int main()
     TestParamMapping();
     TestPatchCompat();
     TestQspiSettingsStore();
+    TestUsbProtocol();
 
     std::printf("[HOST TESTS] passed=%d failed=%d\n", g_passed, g_failed);
     return g_failed == 0 ? 0 : 1;
