@@ -36,6 +36,11 @@ struct RuntimeUiState
 
     bool                       show_jack_map   = false;
 
+    // Live Host Settings (mirrored into QspiSettingsStore on [Save Settings])
+    volatile uint32_t          screensaver_ms     = 30000u;
+    volatile bool              guardrails_enabled = true;
+    volatile uint8_t           tape_ch_mode       = 0u;
+
     // Pending actions consumed safely by main()
     volatile int  requested_applet_index   = -1;
     volatile bool requested_rescan         = false;
@@ -44,6 +49,7 @@ struct RuntimeUiState
     volatile int  requested_capture_scene  = -1;
     volatile int  requested_recall_scene   = -1;
     volatile bool requested_toggle_gate_adv = false;
+    volatile bool requested_apply_settings = false;
 
     // Toast notification banner
     char     toast_msg[32]   = {0};
@@ -306,11 +312,150 @@ class SceneSidecarPage : public daisy::UiPage
     bool            editing_;
 };
 
+class SettingsPage : public daisy::UiPage
+{
+  public:
+    explicit SettingsPage(RuntimeUiState& state) : state_(state), cursor_(0) {}
+
+    void OnShow() override
+    {
+        if(state_.living_tape)
+            state_.living_tape->EnterMenuAutoHold();
+    }
+
+    void OnHide() override
+    {
+        if(state_.living_tape)
+            state_.living_tape->ExitMenuAutoHold();
+    }
+
+    bool OnMenuEncoderTurned(int16_t turns, uint16_t) override
+    {
+        cursor_ += turns;
+        if(cursor_ < 0)
+            cursor_ = 0;
+        if(cursor_ >= kTotalRows)
+            cursor_ = kTotalRows - 1;
+        return true;
+    }
+
+    bool OnOkayButton(uint8_t numberOfPresses, bool) override
+    {
+        if(numberOfPresses == 0)
+            return true;
+
+        if(cursor_ == kRowScreensaver)
+        {
+            const uint32_t cur = state_.screensaver_ms;
+            if(cur == 0u)
+                state_.screensaver_ms = 15000u;
+            else if(cur <= 15000u)
+                state_.screensaver_ms = 30000u;
+            else if(cur <= 30000u)
+                state_.screensaver_ms = 60000u;
+            else if(cur <= 60000u)
+                state_.screensaver_ms = 300000u;
+            else
+                state_.screensaver_ms = 0u;
+            state_.requested_apply_settings = true;
+        }
+        else if(cursor_ == kRowGuardrails)
+        {
+            state_.guardrails_enabled       = !state_.guardrails_enabled;
+            state_.requested_apply_settings = true;
+        }
+        else if(cursor_ == kRowTapeMode)
+        {
+            state_.tape_ch_mode = (state_.tape_ch_mode == 0u) ? 1u : 0u;
+            state_.requested_apply_settings = true;
+        }
+        else if(cursor_ == kRowSave)
+        {
+            state_.requested_apply_settings = true;
+            state_.requested_save_default   = true;
+            Close();
+        }
+        else
+        {
+            Close();
+        }
+        return true;
+    }
+
+    void Draw(const daisy::UiCanvasDescriptor& canvas) override
+    {
+        if(canvas.id_ != canvasOledDisplay)
+            return;
+
+        auto& display = *reinterpret_cast<OledDisplayType*>(canvas.handle_);
+        display.DrawRect(0, 0, 127, 10, true, true);
+        display.SetCursor(2, 2);
+        display.WriteString("HOST SETTINGS", Font_6x8, false);
+
+        for(int idx = 0; idx < kTotalRows; idx++)
+        {
+            const int  y   = 13 + idx * 10;
+            const bool sel = (idx == cursor_);
+            if(sel)
+                display.DrawRect(0, y - 1, 127, y + 8, true, true);
+
+            daisy::FixedCapStr<24> line;
+            if(idx == kRowScreensaver)
+            {
+                const uint32_t ms = state_.screensaver_ms;
+                line.Append(" Screen: ");
+                if(ms == 0u)
+                    line.Append("OFF");
+                else if(ms < 60000u)
+                {
+                    line.AppendInt(static_cast<int>(ms / 1000u));
+                    line.Append("s");
+                }
+                else
+                {
+                    line.AppendInt(static_cast<int>(ms / 60000u));
+                    line.Append("m");
+                }
+            }
+            else if(idx == kRowGuardrails)
+            {
+                line.Append(state_.guardrails_enabled ? " Guardrails: ON" : " Guardrails: OFF");
+            }
+            else if(idx == kRowTapeMode)
+            {
+                line.Append(state_.tape_ch_mode == 0u ? " Tape: DRY+WET" : " Tape: QUAD IN");
+            }
+            else if(idx == kRowSave)
+            {
+                line.Append(" [Save to QSPI]");
+            }
+            else
+            {
+                line.Append(" [Back]");
+            }
+
+            display.SetCursor(2, y);
+            display.WriteString(line.Cstr(), Font_6x8, !sel);
+        }
+    }
+
+  private:
+    static constexpr int kRowScreensaver = 0;
+    static constexpr int kRowGuardrails  = 1;
+    static constexpr int kRowTapeMode    = 2;
+    static constexpr int kRowSave        = 3;
+    static constexpr int kRowBack        = 4;
+    static constexpr int kTotalRows      = 5;
+
+    RuntimeUiState& state_;
+    int             cursor_;
+};
+
 class BrowserPage : public daisy::UiPage
 {
   public:
-    BrowserPage(RuntimeUiState& state, SceneSidecarPage& scene_page)
-    : state_(state), scene_page_(scene_page), cursor_(0)
+    BrowserPage(RuntimeUiState& state, SceneSidecarPage& scene_page, SettingsPage& settings_page)
+    : state_(state), scene_page_(scene_page), settings_page_(settings_page), cursor_(0)
     {
     }
 
@@ -367,10 +512,15 @@ class BrowserPage : public daisy::UiPage
         }
         else if(cursor_ == num_applets + 2)
         {
+            if(GetParentUI())
+                GetParentUI()->OpenPage(settings_page_);
+        }
+        else if(cursor_ == num_applets + 3)
+        {
             state_.requested_rescan = true;
             cursor_                 = 0;
         }
-        else if(cursor_ == num_applets + 3)
+        else if(cursor_ == num_applets + 4)
         {
             state_.requested_save_default = true;
             Close();
@@ -436,9 +586,13 @@ class BrowserPage : public daisy::UiPage
             }
             else if(idx == num_applets + 2)
             {
-                line.Append(" [Rescan SD]");
+                line.Append(" [Settings]");
             }
             else if(idx == num_applets + 3)
+            {
+                line.Append(" [Rescan SD]");
+            }
+            else if(idx == num_applets + 4)
             {
                 line.Append(" [Save Default]");
             }
@@ -453,10 +607,11 @@ class BrowserPage : public daisy::UiPage
     }
 
   private:
-    int TotalItems() const { return static_cast<int>(state_.loader->GetCount()) + 5; }
+    int TotalItems() const { return static_cast<int>(state_.loader->GetCount()) + 6; }
 
     RuntimeUiState&   state_;
     SceneSidecarPage& scene_page_;
+    SettingsPage&     settings_page_;
     int               cursor_;
 };
 

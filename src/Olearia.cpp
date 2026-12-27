@@ -69,7 +69,8 @@ olearia::SdramArena     sdramArena(g_sdram.scratch_arena, sizeof(g_sdram.scratch
 olearia::AppletLoader   appletLoader;
 olearia::RuntimeUiState   uiState;
 olearia::SceneSidecarPage sceneSidecarPage(uiState);
-olearia::BrowserPage      browserPage(uiState, sceneSidecarPage);
+olearia::SettingsPage     settingsPage(uiState);
+olearia::BrowserPage      browserPage(uiState, sceneSidecarPage, settingsPage);
 olearia::HudPage          hudPage(uiState, browserPage);
 
 // Audio-thread synchronization & fade state
@@ -789,8 +790,11 @@ int main(void)
     // 7. Load power-loss atomic A/B QSPI settings (with D-Cache invalidation & CRC-32)
     olearia::QspiSettingsStore settings(patch.seed.qspi);
     settings.Init();
-    screenSaverTimeOutMs  = settings.Data().screensaver_timeout_ms;
-    hostGuardrailsEnabled = (settings.Data().guardrails_enabled != 0u);
+    screenSaverTimeOutMs       = settings.Data().screensaver_timeout_ms;
+    hostGuardrailsEnabled      = (settings.Data().guardrails_enabled != 0u);
+    uiState.screensaver_ms     = screenSaverTimeOutMs;
+    uiState.guardrails_enabled = hostGuardrailsEnabled;
+    uiState.tape_ch_mode       = settings.Data().tape_ch_mode;
     for(int i = 0; i < OLEARIA_NUM_CTRLS; i++)
     {
         voctScale[i]  = settings.Data().voct_scale[i];
@@ -890,6 +894,17 @@ int main(void)
             uiState.ShowToast(appletLoader.IsSdMounted() ? "SD rescanned" : "No SD card");
         }
 
+        if(uiState.requested_apply_settings)
+        {
+            uiState.requested_apply_settings = false;
+            screenSaverTimeOutMs             = uiState.screensaver_ms;
+            hostGuardrailsEnabled            = uiState.guardrails_enabled;
+            settings.Data().screensaver_timeout_ms = uiState.screensaver_ms;
+            settings.Data().guardrails_enabled     = uiState.guardrails_enabled ? 1u : 0u;
+            settings.Data().tape_ch_mode           = uiState.tape_ch_mode;
+            livingTape.SetChannelMode(uiState.tape_ch_mode);
+        }
+
         if(uiState.requested_save_default)
         {
             uiState.requested_save_default = false;
@@ -900,11 +915,15 @@ int main(void)
                          cur.filename,
                          sizeof(settings.Data().default_applet) - 1);
             settings.Data().default_applet[sizeof(settings.Data().default_applet) - 1] = '\0';
+            settings.Data().screensaver_timeout_ms = uiState.screensaver_ms;
+            settings.Data().guardrails_enabled     = uiState.guardrails_enabled ? 1u : 0u;
+            settings.Data().tape_ch_mode           = uiState.tape_ch_mode;
 
             PauseAudioForSwap();
             const bool saved = settings.Save();
             ResumeAudioAfterSwap();
-            uiState.ShowToast(saved ? "Saved default!" : "Save failed!");
+            olearia::Watchdog::Pet();
+            uiState.ShowToast(saved ? "Saved QSPI!" : "Save failed!");
         }
 
         if(uiState.requested_toggle_gate_adv)
