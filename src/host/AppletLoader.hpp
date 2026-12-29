@@ -58,12 +58,29 @@ class AppletLoader
                                     size_t                out_error_len);
 
     /**
+     * @brief Validate and load an .olr image already staged in memory (e.g. USB-CDC Hot Bank).
+     *        Must be called from main() while audio is faded/paused.
+     */
+    const OleariaAppletHeader* LoadFromBuffer(const uint8_t*        buf,
+                                              size_t                file_size,
+                                              SdramArena&           arena,
+                                              const OleariaHostApi* host_api,
+                                              char*                 out_error,
+                                              size_t                out_error_len);
+
+    /**
      * @brief Main-loop-only read-only file loader for OleariaHostApi::load_file().
      *        Rejects ISR calls, normalizes paths to 0:/..., and rejects ".." traversal.
      */
     size_t LoadFileMainLoop(const char* path, void* dst, size_t max_bytes);
 
   private:
+    const OleariaAppletHeader* LoadValidatedImage(const uint8_t*        src_buf,
+                                                  size_t                file_size,
+                                                  SdramArena&           arena,
+                                                  const OleariaHostApi* host_api,
+                                                  char*                 out_error,
+                                                  size_t                out_error_len);
     void ResetCatalogWithBuiltin();
     bool HasOlrExtension(const char* name) const;
     bool ReadHeaderFromSd(const char* full_path, OleariaAppletHeader& out_hdr);

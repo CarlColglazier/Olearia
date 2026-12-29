@@ -1,6 +1,6 @@
 # Olearia — Progress & Modular Design Notes
 
-*Last updated: 2026-12-26*
+*Last updated: 2026-12-29*
 
 ---
 
@@ -42,6 +42,13 @@
 - **6-Scenario Simulator Testbench (`tools/olearia_sim/`):**
   - Upgraded to an auto-discovering 6-scenario `olearia_sim` testbench with real bitmap font `.pgm` OLED renders and optional `.wav` output.
 
+### Verified on Hardware (`2026-12-29`, `dev`)
+- Flashed Daisy Bootloader (`v6.4`, 2000 ms) and Olearia Host OS (`BOOT_SRAM` @ `0x90040000`) to physical Daisy Patch.
+- **Fixed `ITCMRAM` `INVSTATE` UsageFault crash (`PC=0x00000000`, `LR=0x00000AB3`, `CFSR=0x00020000`):** moved `AudioCallback` and `LivingTape::RecordBlockIsr` back to AXI SRAM (I-Cache enabled) in `src/Olearia.cpp` and `src/host/LivingTape.hpp`, eliminating the cross-region `ld` veneer fault at `System::GetTick()`.
+- **Fixed MicroSD mounting (`NO SD`):** switched `SdmmcHandler::Config::width` to `BusWidth::BITS_1` in `src/host/AppletLoader.cpp`.
+- **Fixed applet encoder escape trap:** added a 600 ms long-press detector in `GenerateUiEvents()` (`src/Olearia.cpp`) emitting `isRetriggering = true` so holding the encoder cleanly exits applets like `turing_euclid` back to the **OLEARIA** menu.
+- **Wired USB-CDC hot-loading:** connected `usbService` to `patch.seed.usb_handle` (`FS_INTERNAL`, `OTG_FS_IRQn` priority `5,0`, 4 KB main-loop RX ring buffer) and added `AppletLoader::LoadFromBuffer()` sharing `LoadValidatedImage()`.
+
 ### Previous Baseline (`2026-12-25`)
 - Built standalone `.olr` applets (`reverb.olr`, `noise.olr`, `scope.olr`), `OLEARIA_MAGIC = 'OLRA'` packer/verifier, FPU `FZ | DN` denormal protection, and initial [SPEC.md](file:///Users/carlcolglazier/Documents/programs/Olearia/docs/SPEC.md) + [DSP_SURVEY.md](file:///Users/carlcolglazier/Documents/programs/Olearia/docs/DSP_SURVEY.md).
 - Verified physical Daisy Patch bring-up (`make program-boot` @ `0x08000000`, `make program-dfu` @ `0x90040000`).
@@ -51,10 +58,11 @@
 ## 2. Pending Verification & Next Immediate Tasks
 
 1. **Hardware Bring-Up Checklist (on Daisy Patch):**
-   - [ ] Verify built-in Reverb audio (`IN 1–2 → OUT 1–2`), `CTRL 1–4` unit readouts, `GATE IN 1` Freeze, Living Tape `TP:R`/`TP:H`, and Jack Map X-Ray.
-   - [ ] Verify encoder opens **OLEARIA** browser (auto-holding Living Tape) and 30 s OLED screensaver sleeps/wakes cleanly.
-   - [ ] Copy `build/applets/*.olr` (all 7: `reverb`, `noise`, `scope`, `tape_grain`, `chaos`, `tape_delay`, `compat_trem`) to a FAT32 MicroSD card under `/applets/`, run `[Rescan SD]` (note: if `NO SD` occurs on a specific card, try `SdmmcHandler::BusWidth::BITS_1` in `src/host/AppletLoader.cpp`).
-   - [ ] Load `S:`/`H:` applets dynamically from SD / 8 MiB Hot Bank and verify audio/CV/OLED behavior.
+   - [x] Flash bootloader & Host OS, boot into built-in Reverb cleanly.
+   - [x] Mount FAT32 MicroSD (`BusWidth::BITS_1`), scan and load `.olr` applets from `/applets/`.
+   - [x] Verify 600 ms encoder long-press exits applets that claim `on_encoder` (e.g. `turing_euclid`).
+   - [ ] Test USB-CDC hot-load end-to-end (`python3 tools/olearia_usb.py --port /dev/tty.usbmodem* --upload build/applets/chaos.olr`).
+   - [ ] Verify audio/CV I/O across all applets, `GATE IN 1` Freeze, Living Tape `TP:R`/`TP:H`, Jack Map X-Ray, and 30 s screensaver wake.
    - [ ] Test `SceneDeck` capture/recall, 3% knob pickup, `GATE IN 2` Scene Advance, and `SceneSidecarPage` (`BPM` / `LFO>C1..C4`).
    - [ ] Test `[Save Default]` across a power cycle (A/B QSPI sectors `0x90000000`/`0x90001000`), `CrashGuard` instant recovery, and `IWDG1` watchdog reset.
 2. **Merge `dev` → `master` when hardware-verified:**

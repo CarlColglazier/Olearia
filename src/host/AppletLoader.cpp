@@ -173,6 +173,7 @@ void AppletLoader::InitAndScan()
         daisy::SdmmcHandler::Config sd_cfg;
         sd_cfg.Defaults();
         sd_cfg.speed = daisy::SdmmcHandler::Speed::STANDARD;
+        sd_cfg.width = daisy::SdmmcHandler::BusWidth::BITS_1;
         if(g_sdmmc.Init(sd_cfg) == daisy::SdmmcHandler::Result::OK)
         {
             // Lower SDMMC1 IRQ priority below Audio SAI DMA (1,0) & UART MIDI (3,0)
@@ -491,6 +492,30 @@ const OleariaAppletHeader* AppletLoader::Load(size_t                index,
             src_buf = code_dst;
         }
     }
+
+    return LoadValidatedImage(src_buf, file_size, arena, host_api, out_error, out_error_len);
+}
+
+const OleariaAppletHeader* AppletLoader::LoadFromBuffer(const uint8_t*        buf,
+                                                        size_t                file_size,
+                                                        SdramArena&           arena,
+                                                        const OleariaHostApi* host_api,
+                                                        char*                 out_error,
+                                                        size_t                out_error_len)
+{
+    if(!buf || !ValidatePayload(buf, file_size, out_error, out_error_len))
+        return nullptr;
+    return LoadValidatedImage(buf, file_size, arena, host_api, out_error, out_error_len);
+}
+
+const OleariaAppletHeader* AppletLoader::LoadValidatedImage(const uint8_t*        src_buf,
+                                                            size_t                file_size,
+                                                            SdramArena&           arena,
+                                                            const OleariaHostApi* host_api,
+                                                            char*                 out_error,
+                                                            size_t                out_error_len)
+{
+    auto* const code_dst = reinterpret_cast<uint8_t*>(OLEARIA_APPLET_CODE_BASE);
 
     // Copy validated code image into 0x24040000 while MPU temporarily permits writes
     MpuGuard::SetAppletCodeWritable(true);

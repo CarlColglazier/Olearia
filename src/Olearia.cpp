@@ -23,7 +23,9 @@
 #include "host/UsbService.hpp"
 #include "host/Watchdog.hpp"
 
-#define OLEARIA_ITCM_TEXT __attribute__((section(".itcmram_text")))
+// NOTE: Kept in AXI SRAM (I-Cache enabled) — placing AudioCallback in ITCMRAM
+// caused UsageFault INVSTATE (PC=0x00000000) via cross-region ld veneer at GetTick.
+#define OLEARIA_ITCM_TEXT
 
 using namespace daisy;
 
@@ -75,11 +77,47 @@ olearia::BrowserPage      browserPage(uiState, sceneSidecarPage, settingsPage);
 olearia::HudPage          hudPage(uiState, browserPage);
 
 constexpr size_t kUsbUploadStagingBytes = 512u * 1024u;
-void UsbTxStub(const uint8_t*, size_t, void*) {}
-olearia::UsbService usbService(
-    g_sdram.hot_bank + (olearia::SdramMap::kHotBankBytes - kUsbUploadStagingBytes),
-    kUsbUploadStagingBytes,
-    &UsbTxStub);
+constexpr size_t kUsbRxRingBytes        = 4096u;
+uint8_t          g_usb_rx_ring[kUsbRxRingBytes];
+volatile size_t  g_usb_rx_head = 0u;
+volatile size_t  g_usb_rx_tail = 0u;
+uint8_t* const   g_usb_upload_buf
+    = g_sdram.hot_bank + (olearia::SdramMap::kHotBankBytes - kUsbUploadStagingBytes);
+
+void UsbRxCallback(uint8_t* buff, uint32_t* len)
+{
+    if(!buff || !len)
+        return;
+    const uint32_t n = *len;
+    size_t         h = g_usb_rx_head;
+    const size_t   t = g_usb_rx_tail;
+    for(uint32_t i = 0; i < n; i++)
+    {
+        const size_t next = (h + 1u) & (kUsbRxRingBytes - 1u);
+        if(next == t)
+            break; // drop on overflow rather than stalling USB IRQ
+        g_usb_rx_ring[h] = buff[i];
+        h                = next;
+    }
+    g_usb_rx_head = h;
+}
+
+void UsbTxCallback(const uint8_t* data, size_t len, void*)
+{
+    if(!data || len == 0u)
+        return;
+    for(int attempt = 0; attempt < 20; attempt++)
+    {
+        if(patch.seed.usb_handle.TransmitInternal(const_cast<uint8_t*>(data), len)
+           == UsbHandle::Result::OK)
+        {
+            return;
+        }
+        System::Delay(1);
+    }
+}
+
+olearia::UsbService usbService(g_usb_upload_buf, kUsbUploadStagingBytes, &UsbTxCallback);
 
 // Audio-thread synchronization & fade state
 volatile AudioRunState              audioState   = AudioRunState::PAUSED;
@@ -116,6 +154,9 @@ volatile uint32_t screenSaverTimeOutMs = 30000;
 volatile uint32_t lastUiActivityMs     = 0;
 volatile bool     screenSaverActive    = false;
 bool              swallowNextRelease   = false;
+bool              encoderHeld          = false;
+bool              encoderLongSent      = false;
+uint32_t          encoderPressStartMs  = 0;
 bool              safePassthroughMode  = false;
 
 // ---- OleariaHostApi C callbacks ----
@@ -303,8 +344,11 @@ void ConfigureIrqPriorities()
     HAL_NVIC_SetPriority(DMA2_Stream3_IRQn, 4, 0);
     HAL_NVIC_SetPriority(SPI1_IRQn, 4, 0);
 
-    // SDMMC1: (5, 0) — never preempts the 0.33 ms audio ISR
+    // SDMMC1 & USB OTG FS: (5, 0) — never preempts the 0.33 ms audio ISR
     HAL_NVIC_SetPriority(SDMMC1_IRQn, 5, 0);
+#if defined(OTG_FS_IRQn)
+    HAL_NVIC_SetPriority(OTG_FS_IRQn, 5, 0);
+#endif
 }
 
 void InitUi()
@@ -351,10 +395,25 @@ OLEARIA_ITCM_TEXT void GenerateUiEvents()
     }
 
     if(pressed)
-        eventQueue.AddButtonPressed(bttnEncoder, 1);
+    {
+        encoderHeld         = true;
+        encoderLongSent     = false;
+        encoderPressStartMs = System::GetNow();
+        eventQueue.AddButtonPressed(bttnEncoder, 1, false);
+    }
+
+    if(encoderHeld && !encoderLongSent
+       && static_cast<int32_t>(System::GetNow() - encoderPressStartMs) >= 600)
+    {
+        encoderLongSent    = true;
+        swallowNextRelease = true;
+        eventQueue.AddButtonPressed(bttnEncoder, 1, true);
+    }
 
     if(released)
     {
+        encoderHeld     = false;
+        encoderLongSent = false;
         if(swallowNextRelease)
             swallowNextRelease = false;
         else if(!screenSaverActive)
@@ -851,12 +910,100 @@ int main(void)
     // Start independent hardware watchdog (~2 s timeout) after first applet is running
     olearia::Watchdog::Start(1000u);
 
+    // Initialize internal USB-CDC for .olr hot-loading & telemetry (main-loop drained)
+    patch.seed.usb_handle.Init(UsbHandle::FS_INTERNAL);
+    patch.seed.usb_handle.SetReceiveCallback(&UsbRxCallback, UsbHandle::FS_INTERNAL);
+#if defined(OTG_FS_IRQn)
+    HAL_NVIC_SetPriority(OTG_FS_IRQn, 5, 0);
+#endif
+
+    // Expose last crash telemetry snapshot over USB CMD_GET_CRASH
+    {
+        const volatile olearia::CrashRecord& rec = olearia::GetCrashRecord();
+        olearia::UsbService::CrashSnapshot   snap{};
+        snap.cfsr        = rec.fault_cfsr;
+        snap.hfsr        = rec.fault_hfsr;
+        snap.mmfar       = rec.fault_mmfar;
+        snap.bfar        = rec.fault_bfar;
+        snap.pc          = rec.fault_pc;
+        snap.lr          = rec.fault_lr;
+        snap.crash_count = rec.crash_count;
+        for(size_t i = 0; i < sizeof(snap.applet_name); i++)
+            snap.applet_name[i] = rec.applet_name[i];
+        usbService.SetCrash(snap);
+    }
+
     const uint32_t boot_done_ms      = System::GetNow();
     bool           cleared_crash_cnt = false;
 
     while(true)
     {
         olearia::Watchdog::Pet();
+
+        // Drain USB-CDC RX ring buffer (keeps protocol parsing & TX out of USB IRQ)
+        if(g_usb_rx_tail != g_usb_rx_head)
+        {
+            uint8_t      chunk[64];
+            size_t       got = 0u;
+            size_t       t   = g_usb_rx_tail;
+            const size_t h   = g_usb_rx_head;
+            while(t != h && got < sizeof(chunk))
+            {
+                chunk[got++] = g_usb_rx_ring[t];
+                t            = (t + 1u) & (kUsbRxRingBytes - 1u);
+            }
+            g_usb_rx_tail = t;
+
+            olearia::UsbService::StatusSnapshot st{};
+            st.cpu_pct = static_cast<uint8_t>(cpuLoad.GetAvgCpuLoad() * 100.0f + 0.5f);
+            st.active_index
+                = uiState.active_index >= 0 ? static_cast<uint8_t>(uiState.active_index) : 0u;
+            st.flags = (appletLoader.IsSdMounted() ? 1u : 0u)
+                       | (safePassthroughMode ? 2u : 0u)
+                       | (livingTape.IsFrozen() ? 4u : 0u);
+            usbService.SetStatus(st);
+            usbService.FeedBytes(chunk, got);
+        }
+
+        size_t hot_size = 0u;
+        if(usbService.TakeRunHotRequest(&hot_size) && hot_size > 0u)
+        {
+            PauseAudioForSwap();
+            const OleariaAppletHeader* prev
+                = const_cast<const OleariaAppletHeader*>(activeApplet);
+            if(prev && prev->deinit)
+            {
+                olearia::CrashGuard::AppletCallScope scope;
+                prev->deinit();
+            }
+            activeApplet          = nullptr;
+            uiState.active_header = nullptr;
+            ResetAudioGuardrailState();
+
+            char err_buf[32] = {0};
+            const OleariaAppletHeader* loaded = appletLoader.LoadFromBuffer(
+                g_usb_upload_buf, hot_size, sdramArena, &hostApi, err_buf, sizeof(err_buf));
+            if(!loaded)
+            {
+                loaded               = appletLoader.Load(0, sdramArena, &hostApi, nullptr, 0);
+                uiState.active_index = 0;
+                uiState.ShowToast(err_buf[0] ? err_buf : "USB load fail");
+            }
+            else
+            {
+                safePassthroughMode = false;
+                uiState.ShowToast(loaded->meta.name, 1500);
+            }
+
+            sceneDeck.ClearAll();
+            pendingSceneAdvance = false;
+            for(int i = 0; i < OLEARIA_NUM_CTRLS; i++)
+                ctrlLatched[i] = false;
+            activeApplet          = loaded;
+            uiState.active_header = loaded;
+            ResumeAudioAfterSwap();
+            olearia::Watchdog::Pet();
+        }
 
         // Clear CrashGuard boot-loop counter after 5 s of clean uptime
         if(!cleared_crash_cnt

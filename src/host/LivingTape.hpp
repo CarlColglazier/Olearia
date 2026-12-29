@@ -114,10 +114,7 @@ class LivingTape
         MpuGuard::SetLivingTapeWritable(false);
     }
 
-    /** Called from AudioCallback ISR (placed in ITCMRAM). */
-#if !defined(OLEARIA_HOST_TEST)
-    __attribute__((section(".itcmram_text")))
-#endif
+    /** Called from AudioCallback ISR. */
     void RecordBlockIsr(const float* const* in,
                         const float* const* out,
                         size_t              size)
