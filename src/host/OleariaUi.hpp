@@ -464,17 +464,22 @@ class SettingsPage : public daisy::UiPage
     int             cursor_;
 };
 
-class BrowserPage : public daisy::UiPage
+class AppletListPage : public daisy::UiPage
 {
   public:
-    BrowserPage(RuntimeUiState& state, SceneSidecarPage& scene_page, SettingsPage& settings_page)
-    : state_(state), scene_page_(scene_page), settings_page_(settings_page), cursor_(0)
+    AppletListPage(RuntimeUiState& state, daisy::UiPage& browser_page)
+    : state_(state), browser_page_(browser_page), cursor_(0)
     {
     }
 
     void OnShow() override
     {
-        cursor_ = state_.active_index >= 0 ? state_.active_index : 0;
+        const int num_applets = static_cast<int>(state_.loader->GetCount());
+        if(state_.active_index >= 0 && state_.active_index < num_applets)
+            cursor_ = state_.active_index;
+        else
+            cursor_ = 0;
+
         if(state_.living_tape)
             state_.living_tape->EnterMenuAutoHold();
     }
@@ -498,10 +503,16 @@ class BrowserPage : public daisy::UiPage
         return true;
     }
 
-    bool OnOkayButton(uint8_t numberOfPresses, bool) override
+    bool OnOkayButton(uint8_t numberOfPresses, bool isRetriggering) override
     {
         if(numberOfPresses == 0)
             return true;
+
+        if(isRetriggering)
+        {
+            Close();
+            return true;
+        }
 
         const int num_applets = static_cast<int>(state_.loader->GetCount());
         if(cursor_ < num_applets)
@@ -511,32 +522,15 @@ class BrowserPage : public daisy::UiPage
                 state_.requested_applet_index = cursor_;
             }
             state_.show_jack_map = false;
+            daisy::UI* parent    = GetParentUI();
             Close();
+            if(parent)
+                parent->ClosePage(browser_page_);
         }
         else if(cursor_ == num_applets)
         {
-            state_.show_jack_map = !state_.show_jack_map;
-            Close();
-        }
-        else if(cursor_ == num_applets + 1)
-        {
-            if(GetParentUI())
-                GetParentUI()->OpenPage(scene_page_);
-        }
-        else if(cursor_ == num_applets + 2)
-        {
-            if(GetParentUI())
-                GetParentUI()->OpenPage(settings_page_);
-        }
-        else if(cursor_ == num_applets + 3)
-        {
             state_.requested_rescan = true;
             cursor_                 = 0;
-        }
-        else if(cursor_ == num_applets + 4)
-        {
-            state_.requested_save_default = true;
-            Close();
         }
         else
         {
@@ -554,7 +548,7 @@ class BrowserPage : public daisy::UiPage
 
         display.DrawRect(0, 0, 127, 10, true, true);
         display.SetCursor(2, 2);
-        display.WriteString("OLEARIA", Font_6x8, false);
+        display.WriteString("APPLETS", Font_6x8, false);
 
         daisy::FixedCapStr<12> sd_badge;
         sd_badge.Append(state_.loader->IsSdMounted() ? "SD:OK" : "NO SD");
@@ -591,21 +585,157 @@ class BrowserPage : public daisy::UiPage
             }
             else if(idx == num_applets)
             {
+                line.Append(" [Rescan SD]");
+            }
+            else
+            {
+                line.Append(" [Back]");
+            }
+
+            display.SetCursor(2, y);
+            display.WriteString(line.Cstr(), Font_6x8, !sel);
+        }
+    }
+
+  private:
+    int TotalItems() const { return static_cast<int>(state_.loader->GetCount()) + 2; }
+
+    RuntimeUiState& state_;
+    daisy::UiPage&  browser_page_;
+    int             cursor_;
+};
+
+class BrowserPage : public daisy::UiPage
+{
+  public:
+    BrowserPage(RuntimeUiState& state, SceneSidecarPage& scene_page, SettingsPage& settings_page)
+    : state_(state),
+      scene_page_(scene_page),
+      settings_page_(settings_page),
+      applets_page_(state, *this),
+      cursor_(0)
+    {
+    }
+
+    void OnShow() override
+    {
+        cursor_ = kRowApplets;
+        if(state_.living_tape)
+            state_.living_tape->EnterMenuAutoHold();
+    }
+
+    void OnHide() override
+    {
+        if(state_.living_tape)
+            state_.living_tape->ExitMenuAutoHold();
+    }
+
+    bool OnMenuEncoderTurned(int16_t turns, uint16_t) override
+    {
+        cursor_ += turns;
+        if(cursor_ < 0)
+            cursor_ = 0;
+        if(cursor_ >= kTotalRows)
+            cursor_ = kTotalRows - 1;
+        return true;
+    }
+
+    bool OnOkayButton(uint8_t numberOfPresses, bool isRetriggering) override
+    {
+        if(numberOfPresses == 0)
+            return true;
+
+        if(isRetriggering)
+        {
+            Close();
+            return true;
+        }
+
+        if(cursor_ == kRowApplets)
+        {
+            if(GetParentUI())
+                GetParentUI()->OpenPage(applets_page_);
+        }
+        else if(cursor_ == kRowJackMap)
+        {
+            state_.show_jack_map = !state_.show_jack_map;
+            Close();
+        }
+        else if(cursor_ == kRowScenes)
+        {
+            if(GetParentUI())
+                GetParentUI()->OpenPage(scene_page_);
+        }
+        else if(cursor_ == kRowSettings)
+        {
+            if(GetParentUI())
+                GetParentUI()->OpenPage(settings_page_);
+        }
+        else if(cursor_ == kRowSaveDefault)
+        {
+            state_.requested_save_default = true;
+            Close();
+        }
+        else
+        {
+            Close();
+        }
+        return true;
+    }
+
+    void Draw(const daisy::UiCanvasDescriptor& canvas) override
+    {
+        if(canvas.id_ != canvasOledDisplay)
+            return;
+
+        auto& display = *reinterpret_cast<OledDisplayType*>(canvas.handle_);
+
+        display.DrawRect(0, 0, 127, 10, true, true);
+        display.SetCursor(2, 2);
+        display.WriteString("OLEARIA", Font_6x8, false);
+
+        daisy::FixedCapStr<12> sd_badge;
+        sd_badge.Append(state_.loader->IsSdMounted() ? "SD:OK" : "NO SD");
+        display.SetCursor(94, 2);
+        display.WriteString(sd_badge.Cstr(), Font_6x8, false);
+
+        const int num_applets = static_cast<int>(state_.loader->GetCount());
+        const int kVisible    = 5;
+        int       first       = cursor_ - (kVisible / 2);
+        if(first < 0)
+            first = 0;
+        if(first > kTotalRows - kVisible)
+            first = kTotalRows - kVisible;
+
+        for(int row = 0; row < kVisible && (first + row) < kTotalRows; row++)
+        {
+            const int  idx = first + row;
+            const int  y   = 13 + row * 10;
+            const bool sel = (idx == cursor_);
+
+            if(sel)
+                display.DrawRect(0, y - 1, 127, y + 8, true, true);
+
+            daisy::FixedCapStr<24> line;
+            if(idx == kRowApplets)
+            {
+                line.Append(" [Applets (");
+                line.AppendInt(num_applets);
+                line.Append(")]");
+            }
+            else if(idx == kRowJackMap)
+            {
                 line.Append(state_.show_jack_map ? " [HUD View]" : " [Jack Map]");
             }
-            else if(idx == num_applets + 1)
+            else if(idx == kRowScenes)
             {
                 line.Append(" [Scenes & Mod]");
             }
-            else if(idx == num_applets + 2)
+            else if(idx == kRowSettings)
             {
                 line.Append(" [Settings]");
             }
-            else if(idx == num_applets + 3)
-            {
-                line.Append(" [Rescan SD]");
-            }
-            else if(idx == num_applets + 4)
+            else if(idx == kRowSaveDefault)
             {
                 line.Append(" [Save Default]");
             }
@@ -620,11 +750,18 @@ class BrowserPage : public daisy::UiPage
     }
 
   private:
-    int TotalItems() const { return static_cast<int>(state_.loader->GetCount()) + 6; }
+    static constexpr int kRowApplets     = 0;
+    static constexpr int kRowJackMap     = 1;
+    static constexpr int kRowScenes      = 2;
+    static constexpr int kRowSettings    = 3;
+    static constexpr int kRowSaveDefault = 4;
+    static constexpr int kRowBack        = 5;
+    static constexpr int kTotalRows      = 6;
 
     RuntimeUiState&   state_;
     SceneSidecarPage& scene_page_;
     SettingsPage&     settings_page_;
+    AppletListPage    applets_page_;
     int               cursor_;
 };
 
