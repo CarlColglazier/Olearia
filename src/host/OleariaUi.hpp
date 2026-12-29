@@ -176,10 +176,17 @@ class SceneSidecarPage : public daisy::UiPage
         return true;
     }
 
-    bool OnOkayButton(uint8_t numberOfPresses, bool) override
+    bool OnOkayButton(uint8_t numberOfPresses, bool isRetriggering) override
     {
         if(numberOfPresses == 0)
             return true;
+
+        if(isRetriggering)
+        {
+            editing_ = false;
+            Close();
+            return true;
+        }
 
         if(editing_)
         {
@@ -339,10 +346,16 @@ class SettingsPage : public daisy::UiPage
         return true;
     }
 
-    bool OnOkayButton(uint8_t numberOfPresses, bool) override
+    bool OnOkayButton(uint8_t numberOfPresses, bool isRetriggering) override
     {
         if(numberOfPresses == 0)
             return true;
+
+        if(isRetriggering)
+        {
+            Close();
+            return true;
+        }
 
         if(cursor_ == kRowScreensaver)
         {

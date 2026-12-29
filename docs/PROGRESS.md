@@ -60,11 +60,13 @@
 1. **Hardware Bring-Up Checklist (on Daisy Patch):**
    - [x] Flash bootloader & Host OS, boot into built-in Reverb cleanly.
    - [x] Mount FAT32 MicroSD (`BusWidth::BITS_1`), scan and load `.olr` applets from `/applets/`.
-   - [x] Verify 600 ms encoder long-press exits applets that claim `on_encoder` (e.g. `turing_euclid`).
-   - [x] Test USB-CDC hot-load end-to-end (`uv run --with pyserial python3 tools/olearia_usb.py --port /dev/cu.usbmodem* --upload build/applets/chaos.olr` → `Lorenz` live, `5444 B`, `15 frames`).
-   - [ ] Verify audio/CV I/O across all applets, `GATE IN 1` Freeze, Living Tape `TP:R`/`TP:H`, Jack Map X-Ray, and 30 s screensaver wake.
-   - [ ] Test `SceneDeck` capture/recall, 3% knob pickup, `GATE IN 2` Scene Advance, and `SceneSidecarPage` (`BPM` / `LFO>C1..C4`).
-   - [ ] Test `[Save Default]` across a power cycle (A/B QSPI sectors `0x90000000`/`0x90001000`), `CrashGuard` instant recovery, and `IWDG1` watchdog reset.
+   - [x] Verify 600 ms encoder long-press exits applets that claim `on_encoder` (e.g. `turing_euclid`) and submenus (`[Scenes & Mod]`, `[Settings]`).
+   - [x] Test USB-CDC hot-load end-to-end (`make run-usb APPLET=tape_delay`, `--ping --status --crash` → `cpu=9%`, `sd_mounted=True`, `count=0`).
+   - [x] Verify Jack Map X-Ray, 30 s screensaver sleep/wake.
+   - [x] Test `SceneDeck` capture/recall, 3% knob pickup, `GATE IN 2` Scene Advance, and `SceneSidecarPage` (`BPM` / `LFO>C1..C4`).
+   - [x] Test `[Save Default]` across a power cycle (A/B QSPI sectors `0x90000000`/`0x90001000`).
+   - [x] Verify `CrashGuard` instant recovery & `Safe Thru` boot-loop fallback.
+   - [ ] Audio/CV patch shakeout across all 8 applets (`IN 1–2 → OUT 1–2`, `GATE IN 1` Freeze, Living Tape `TP:R`/`TP:H`, `IWDG1` watchdog reset).
 2. **Merge `dev` → `master` when hardware-verified:**
    - Once hardware verification looks solid, push/merge `dev` into `master` and confirm GitHub Actions CI passes.
 3. **Upstream `daisyaudio/libDaisy` Bug Report (Pinned for later):**
