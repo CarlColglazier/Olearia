@@ -89,37 +89,80 @@ def run_loopback_selftest(olr_path: str = "") -> int:
 def main() -> int:
     ap = argparse.ArgumentParser(description="Olearia USB-CDC hot-loader & telemetry client.")
     ap.add_argument("--loopback", action="store_true", help="Run offline protocol loopback test")
-    ap.add_argument("--port", default="", help="Serial device path (e.g. /dev/tty.usbmodem*)")
+    ap.add_argument("--port", default="", help="Serial device path (e.g. /dev/cu.usbmodem*)")
     ap.add_argument("--upload", default="", help="Path to .olr file to upload to SDRAM Hot Bank")
+    ap.add_argument("--ping", action="store_true", help="Ping device and print protocol version")
+    ap.add_argument("--status", action="store_true", help="Print live CPU%%, active applet index, and flags")
+    ap.add_argument("--crash", action="store_true", help="Print captured BACKUP_SRAM CrashRecord")
     args = ap.parse_args()
 
     if args.loopback:
         return run_loopback_selftest(args.upload)
 
-    if not args.port or not args.upload:
-        ap.error("Provide --loopback, or both --port and --upload.")
+    if not args.port:
+        ap.error("Provide --loopback, or --port with --upload / --ping / --status / --crash.")
+
+    if not (args.upload or args.ping or args.status or args.crash):
+        ap.error("Provide at least one action: --upload, --ping, --status, or --crash.")
 
     try:
         import serial  # type: ignore
     except ImportError:
-        print("pyserial is required for hardware uploads: pip install pyserial", file=sys.stderr)
+        print("pyserial is required for hardware uploads: uv run --with pyserial ...", file=sys.stderr)
         return 1
 
-    data = open(args.upload, "rb").read()
-    frames = build_upload_frames(data, os.path.basename(args.upload))
+    def send_and_recv(ser, frame: bytes):
+        ser.write(frame)
+        hdr = ser.read(6)
+        if len(hdr) < 6 or hdr[:2] != MAGIC:
+            raise RuntimeError("Timeout or bad header waiting for device ACK")
+        _cmd, _seq, length = struct.unpack_from("<BBH", hdr, 2)
+        rest = ser.read(length + 4)
+        if len(rest) < length + 4:
+            raise RuntimeError("Truncated response frame")
+        rcmd, _rseq, rpay = decode_frame(hdr + rest)
+        if rcmd != RESP_OK:
+            code = rpay[0] if rpay else -1
+            raise RuntimeError(f"Device returned ERR code={code}")
+        return rpay
+
     with serial.Serial(args.port, 115200, timeout=1.0) as ser:
-        for f in frames:
-            ser.write(f)
-            resp = ser.read(16)
-            if not resp:
-                print("Timeout waiting for device ACK", file=sys.stderr)
-                return 1
-            rcmd, _rseq, rpay = decode_frame(resp)
-            if rcmd != RESP_OK:
-                code = rpay[0] if rpay else -1
-                print(f"Device returned ERR code={code}", file=sys.stderr)
-                return 1
-    print(f"[USB UPLOAD OK] {args.upload} ({len(data)} B, {len(frames)} frames)")
+        seq = 0
+        if args.ping:
+            rpay = send_and_recv(ser, encode_frame(CMD_PING, seq))
+            seq = (seq + 1) & 0xFF
+            ver = rpay[0] if rpay else -1
+            print(f"[USB PING OK] proto_version={ver}")
+
+        if args.status:
+            rpay = send_and_recv(ser, encode_frame(CMD_STATUS, seq))
+            seq = (seq + 1) & 0xFF
+            if len(rpay) >= 4:
+                cpu_pct, active_idx, flags, _res = struct.unpack_from("<BBBB", rpay, 0)
+                print(
+                    f"[USB STATUS] cpu={cpu_pct}% | active_idx={active_idx} "
+                    f"| sd_mounted={bool(flags & 1)} | safe_mode={bool(flags & 2)} "
+                    f"| tape_frozen={bool(flags & 4)}"
+                )
+
+        if args.crash:
+            rpay = send_and_recv(ser, encode_frame(CMD_GET_CRASH, seq))
+            seq = (seq + 1) & 0xFF
+            if len(rpay) >= 60:
+                cfsr, hfsr, mmfar, bfar, pc, lr, crash_count = struct.unpack_from("<7I", rpay, 0)
+                name = rpay[28:60].split(b"\x00", 1)[0].decode("ascii", errors="replace")
+                print(
+                    f"[USB CRASH] name='{name}' | count={crash_count}\n"
+                    f"  PC=0x{pc:08x} LR=0x{lr:08x} CFSR=0x{cfsr:08x} "
+                    f"HFSR=0x{hfsr:08x} MMFAR=0x{mmfar:08x} BFAR=0x{bfar:08x}"
+                )
+
+        if args.upload:
+            data = open(args.upload, "rb").read()
+            frames = build_upload_frames(data, os.path.basename(args.upload))
+            for f in frames:
+                send_and_recv(ser, f)
+            print(f"[USB UPLOAD OK] {args.upload} ({len(data)} B, {len(frames)} frames)")
     return 0
 
 

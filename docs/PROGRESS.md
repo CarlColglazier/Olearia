@@ -61,7 +61,7 @@
    - [x] Flash bootloader & Host OS, boot into built-in Reverb cleanly.
    - [x] Mount FAT32 MicroSD (`BusWidth::BITS_1`), scan and load `.olr` applets from `/applets/`.
    - [x] Verify 600 ms encoder long-press exits applets that claim `on_encoder` (e.g. `turing_euclid`).
-   - [ ] Test USB-CDC hot-load end-to-end (`python3 tools/olearia_usb.py --port /dev/tty.usbmodem* --upload build/applets/chaos.olr`).
+   - [x] Test USB-CDC hot-load end-to-end (`uv run --with pyserial python3 tools/olearia_usb.py --port /dev/cu.usbmodem* --upload build/applets/chaos.olr` → `Lorenz` live, `5444 B`, `15 frames`).
    - [ ] Verify audio/CV I/O across all applets, `GATE IN 1` Freeze, Living Tape `TP:R`/`TP:H`, Jack Map X-Ray, and 30 s screensaver wake.
    - [ ] Test `SceneDeck` capture/recall, 3% knob pickup, `GATE IN 2` Scene Advance, and `SceneSidecarPage` (`BPM` / `LFO>C1..C4`).
    - [ ] Test `[Save Default]` across a power cycle (A/B QSPI sectors `0x90000000`/`0x90001000`), `CrashGuard` instant recovery, and `IWDG1` watchdog reset.
