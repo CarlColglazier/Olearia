@@ -22,7 +22,7 @@ include $(SYSTEM_FILES_DIR)/Makefile
 
 APPLET_DIRS = $(wildcard applets/*)
 
-.PHONY: libs clean-libs applets clean-applets sim sim-wav test-host run-usb clean-all
+.PHONY: libs clean-libs applets clean-applets sim sim-wav test-host run-usb sync-sd hil-test clean-all
 
 libs:
 	$(MAKE) -j -C $(LIBDAISY_DIR)
@@ -62,11 +62,16 @@ test-host:
 	$(MAKE) -C tools/host_tests test
 
 APPLET ?= chaos
-USB_PORT ?= $(firstword $(wildcard /dev/cu.usbmodem*))
+USB_PORT ?= auto
 run-usb:
-	@test -n "$(USB_PORT)" || (echo "No /dev/cu.usbmodem* found (pass USB_PORT=...)" && exit 1)
 	$(MAKE) -C applets/$(APPLET)
-	uv run --with pyserial python3 tools/olearia_usb.py --port $(USB_PORT) --upload build/applets/$(APPLET).olr
+	uv run --offline --with pyserial python3 tools/olearia_usb.py --port $(USB_PORT) --upload build/applets/$(APPLET).olr
+
+sync-sd: applets
+	uv run --offline --with pyserial python3 tools/olearia_usb.py --port $(USB_PORT) --sync-sd build/applets
+
+hil-test:
+	uv run --offline --with pyserial python3 tools/olearia_usb.py --port $(USB_PORT) --hil-test
 
 clean-all: clean clean-applets
 	$(MAKE) -C tools/olearia_sim clean

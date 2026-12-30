@@ -1,6 +1,6 @@
 # Olearia — Progress & Strategic Roadmap
 
-*Last updated: 2026-12-29*
+*Last updated: 2026-12-30*
 
 ---
 
@@ -28,6 +28,8 @@ The bare-metal Host OS infrastructure (MPU isolation, 64 MiB SDRAM split, A/B QS
 - Added 600 ms encoder long-press escape out of applets and submenus, and split `[Applets (N)]` into `AppletListPage`.
 - Verified end-to-end USB-CDC hot-loading (`make run-usb`) and telemetry (`--ping --status --crash`), Jack Map X-Ray, 30 s screensaver, `SceneDeck`, `[Save Default]` A/B QSPI persistence, and `CrashGuard` recovery.
 - Wired TRS UART MIDI input (`OleariaMidiEvent` lock-free SPSC ring buffer + 24 PPQN MIDI Clock / Start / Stop sync).
+- Upgraded `[Jack Map]` to a 3-page encoder-scrollable X-Ray covering all 17 faceplate jacks (`AUDIO 1/3`, `CV IN 2/3`, `GT/CV 3/3` with live voltmeters and Host Sidecar fallback routing).
+- Verified full USB-CDC remote control & automated Hardware-In-The-Loop suite (`make hil-test`), over-the-wire MicroSD `.olr` sync (`make sync-sd`), closed-loop silicon DSP benchmarking (`--bench`), 1-cable `1V/Oct` auto-calibration (`--calibrate-voct`), and live TRS MIDI sniffing (`--midi-monitor`).
 
 ### Core Architecture Baseline
 - **Submodules & Toolchain:** `libDaisy v9.0.0`, latest `DaisySP`, ARM GCC 16.2.1 (`-fno-exceptions -fno-rtti`, link-time `--wrap=malloc` heap trap, `.su` stack gatekeeper).

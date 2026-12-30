@@ -84,6 +84,20 @@ class AppletLoader
                               size_t                       out_filename_len,
                               void (*pet_watchdog)() = nullptr);
 
+    /**
+     * @brief Validate and write an .olr binary to 0:/applets/<filename> using
+     *        IDMA-safe AXI SRAM 4 KB chunks (main loop only).
+     */
+    bool SaveAppletToSd(const char*    filename,
+                        const uint8_t* buf,
+                        size_t         file_size,
+                        void (*pet_watchdog)() = nullptr);
+
+    /**
+     * @brief Delete 0:/applets/<filename> from MicroSD (main loop only).
+     */
+    bool DeleteAppletFromSd(const char* filename);
+
   private:
     const OleariaAppletHeader* LoadValidatedImage(const uint8_t*        src_buf,
                                                   size_t                file_size,

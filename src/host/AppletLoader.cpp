@@ -713,4 +713,81 @@ bool AppletLoader::BounceLivingTapeToSd(const OleariaLivingTapeInfo& tape,
     return true;
 }
 
+bool AppletLoader::SaveAppletToSd(const char*    filename,
+                                  const uint8_t* buf,
+                                  size_t         file_size,
+                                  void (*pet_watchdog)())
+{
+    if(__get_IPSR() != 0u)
+        return false;
+    if(!sd_mounted_ || !filename || !buf || !HasOlrExtension(filename))
+        return false;
+
+    for(const char* p = filename; *p != '\0'; ++p)
+    {
+        if(*p == '/' || *p == '\\' || *p == ':' || (p[0] == '.' && p[1] == '.'))
+            return false;
+    }
+
+    if(!ValidatePayload(buf, file_size, nullptr, 0))
+        return false;
+
+    const FRESULT mk_res = f_mkdir("0:/applets");
+    if(mk_res != FR_OK && mk_res != FR_EXIST)
+        return false;
+
+    char full_path[96];
+    MakeAppletPath(full_path, sizeof(full_path), filename);
+
+    if(f_open(&g_file, full_path, FA_WRITE | FA_CREATE_ALWAYS) != FR_OK)
+        return false;
+
+    size_t done = 0u;
+    while(done < file_size)
+    {
+        if(pet_watchdog)
+            pet_watchdog();
+
+        const size_t rem   = file_size - done;
+        const size_t chunk = rem > sizeof(g_io_chunk) ? sizeof(g_io_chunk) : rem;
+        std::memcpy(g_io_chunk, buf + done, chunk);
+        const uint32_t clean_len = static_cast<uint32_t>((chunk + 31u) & ~static_cast<size_t>(31u));
+        SCB_CleanDCache_by_Addr(reinterpret_cast<uint32_t*>(g_io_chunk),
+                                static_cast<int32_t>(clean_len));
+
+        UINT          written = 0u;
+        const FRESULT res = f_write(&g_file, g_io_chunk, static_cast<UINT>(chunk), &written);
+        if(res != FR_OK || written != chunk)
+        {
+            f_close(&g_file);
+            return false;
+        }
+        done += chunk;
+    }
+
+    f_sync(&g_file);
+    f_close(&g_file);
+    if(pet_watchdog)
+        pet_watchdog();
+    return true;
+}
+
+bool AppletLoader::DeleteAppletFromSd(const char* filename)
+{
+    if(__get_IPSR() != 0u)
+        return false;
+    if(!sd_mounted_ || !filename || !HasOlrExtension(filename))
+        return false;
+
+    for(const char* p = filename; *p != '\0'; ++p)
+    {
+        if(*p == '/' || *p == '\\' || *p == ':' || (p[0] == '.' && p[1] == '.'))
+            return false;
+    }
+
+    char full_path[96];
+    MakeAppletPath(full_path, sizeof(full_path), filename);
+    return f_unlink(full_path) == FR_OK;
+}
+
 } // namespace olearia

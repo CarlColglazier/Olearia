@@ -242,7 +242,16 @@ To enable `< 1 s` `.olr` hot-uploading, live `128×64` OLED screenshot capture, 
   - `CMD_GET_CRASH (0x03)` → `CrashRecord` snapshot (`CFSR`, `HFSR`, `MMFAR`, `BFAR`, `PC`, `LR`, `crash_count`, `applet_name[32]`)
   - `CMD_GET_OLED (0x04)` → returns 512-byte half (`0` = top `y=0..31`, `1` = bottom `y=32..63`) of the live `128×64` 1-bit `MirroredOledCanvas` framebuffer
   - `CMD_INJECT_MIDI (0x05)` → injects 1..N 3-byte MIDI messages directly into the Host MIDI SPSC queue & `HostSidecars` clock sync
+  - `CMD_UI_INPUT (0x06)` → injects virtual encoder turns, short click, and 600 ms long-press events (waking screensaver)
+  - `CMD_SET_IO (0x07)` → overrides/pulses virtual `CTRL 1–4` (`0..1`) and `GATE IN 1–2`, with automatic physical-pot takeover (`>4%` movement)
+  - `CMD_HOST_ACTION (0x08)` / `CMD_LIST_APPLETS (0x09)` → enumerates installed built-in/SD applets and executes direct applet switches, Jack Map page selection, SD rescans, scene capture/recall, and Living Tape freeze/mode control
+  - `CMD_TELEMETRY (0x0A)` → returns 134-byte real-time telemetry (`avg` + worst-case `max` block CPU permille, `CTRL` raw/conditioned/mapped floats, `IN 1–4` envelopes, `OUT 1–4` peaks, `CV OUT 1–2` volts, gate states, `in_patched_mask`, `BPM`, MIDI RX count + last event)
+  - `CMD_READ_TAPE (0x0B)` → streams chronological 4-channel 48 kHz 16-bit PCM chunks directly from Living Tape SDRAM
+  - `CMD_SET_STIMULUS (0x0C)` → injects deterministic input audio (`SILENCE`, `IMPULSE`, `SINE`, `NOISE` + cascade/quadrature modes) for closed-loop silicon DSP benchmarking (`--bench`)
+  - `CMD_VOCT_CAL (0x0D)` → drives exact 12-bit `CV OUT 1` test voltages and commits per-channel `voct_scale[4]` / `voct_offset[4]` to atomic A/B QSPI for 1-cable `1V/Oct` self-calibration (`--calibrate-voct`)
+  - `CMD_DRAIN_MIDI (0x0E)` → drains timestamped TRS/USB MIDI tap ring buffer for live message sniffing and 24-PPQN clock jitter analysis (`--midi-monitor`)
   - `CMD_UPLOAD_BEGIN (0x10)` / `CMD_UPLOAD_CHUNK (0x11)` / `CMD_UPLOAD_END (0x12)` → chunked transfer with full-image CRC-32 check into the top `512 KB` of the SDRAM Hot Bank
   - `CMD_RUN_HOT (0x13)` → flags `main()` to load and run the staged `.olr`
+  - `CMD_SAVE_SD (0x14)` / `CMD_DELETE_SD (0x15)` → validates and writes/prunes `.olr` files directly on `0:/applets/` via IDMA-safe AXI SRAM chunks (`make sync-sd` / `--sync-sd`)
   - Responses: `RESP_OK (0x80)` / `RESP_ERR (0x81)` (`BAD_CMD`, `BAD_STATE`, `TOO_LARGE`, `BAD_CRC`, `BAD_LEN`)
-- **Desktop CLI (`tools/olearia_usb.py`):** Supports `--ping`, `--status`, `--crash`, `--oled snap.pgm`, `--midi`, `--midi-clock BPM`, `--upload`, and stdlib-only `--loopback`.
+- **Desktop CLI & HIL Runner (`tools/olearia_usb.py`):** Supports `--ping`, `--status`, `--telemetry`, `--list`, `--select`, `--jack-map`, `--enc`/`--click`/`--long-press`, `--set-ctrl`/`--gate`/`--clear-io`, `--sync-sd` (`make sync-sd`), `--bench`, `--calibrate-voct`/`--get-voct-cal`, `--midi-monitor`, `--crash`, `--oled snap.pgm`, `--oled-ascii`, `--midi`, `--midi-clock BPM`, `--capture-wav out.wav`, `--upload`, `--hil-test` (`make hil-test`), and stdlib-only `--loopback`.

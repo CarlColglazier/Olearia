@@ -23,6 +23,7 @@
 #include "host/SdramArena.hpp"
 #include "host/UsbService.hpp"
 #include "host/Watchdog.hpp"
+#include "host/WavBounce.hpp"
 
 // NOTE: Kept in AXI SRAM (I-Cache enabled) — placing AudioCallback in ITCMRAM
 // caused UsageFault INVSTATE (PC=0x00000000) via cross-region ld veneer at GetTick.
@@ -93,8 +94,23 @@ constexpr size_t kMaxMidiPerBlock = 16u;
 OleariaMidiEvent g_midi_ring[kMidiRingSize];
 volatile size_t  g_midi_head = 0u;
 volatile size_t  g_midi_tail = 0u;
-uint32_t         g_last_midi_clk_ms = 0u;
-float            g_midi_clk_dt_ema  = 0.0f;
+uint32_t          g_last_midi_clk_ms = 0u;
+float             g_midi_clk_dt_ema  = 0.0f;
+volatile uint32_t g_midi_rx_count    = 0u;
+volatile uint8_t  g_last_midi[3]     = {0u, 0u, 0u};
+
+struct MidiTapEntry
+{
+    uint32_t ms;
+    uint8_t  status;
+    uint8_t  d1;
+    uint8_t  d2;
+    uint8_t  _pad;
+};
+constexpr size_t kMidiTapSize = 64u;
+MidiTapEntry     g_midi_tap[kMidiTapSize];
+volatile size_t  g_midi_tap_head = 0u;
+volatile size_t  g_midi_tap_tail = 0u;
 
 bool PackMidiEvent(const MidiEvent& ev, OleariaMidiEvent& out)
 {
@@ -150,6 +166,26 @@ bool PackMidiEvent(const MidiEvent& ev, OleariaMidiEvent& out)
 
 void EnqueueRawMidi(uint8_t status, uint8_t d1, uint8_t d2)
 {
+    const uint32_t now_ms = System::GetNow();
+    g_midi_rx_count       = g_midi_rx_count + 1u;
+    if((status != 0xF8u && status != 0xFEu) || g_last_midi[0] == 0u)
+    {
+        g_last_midi[0] = status;
+        g_last_midi[1] = d1;
+        g_last_midi[2] = d2;
+    }
+
+    {
+        const size_t th    = g_midi_tap_head;
+        const size_t tnext = (th + 1u) & (kMidiTapSize - 1u);
+        if(tnext != g_midi_tap_tail)
+        {
+            g_midi_tap[th] = {now_ms, status, d1, d2, 0u};
+            __DMB();
+            g_midi_tap_head = tnext;
+        }
+    }
+
     if(status >= 0xF8u)
     {
         if(status == 0xFAu) // Start
@@ -260,8 +296,18 @@ float ctrlLatchVal[OLEARIA_NUM_CTRLS]    = {0.5f, 0.5f, 0.5f, 0.5f};
 float ctrlLatchOrigin[OLEARIA_NUM_CTRLS] = {0.5f, 0.5f, 0.5f, 0.5f};
 volatile bool pendingSceneAdvance        = false;
 
-// Host signal telemetry (in_env + in_trig with hysteresis & 10 ms holdoff)
+// USB virtual CTRL 1..4 & GATE IN 1..2 bench overrides (auto-release on >4% physical knob move)
+volatile uint8_t usbCtrlOverrideMask              = 0u;
+volatile float   usbCtrlVal[OLEARIA_NUM_CTRLS]    = {0.5f, 0.5f, 0.5f, 0.5f};
+float            usbCtrlOrigin[OLEARIA_NUM_CTRLS] = {0.5f, 0.5f, 0.5f, 0.5f};
+volatile uint8_t usbGateOverrideMask              = 0u;
+volatile uint8_t usbGateStateMask                 = 0u;
+volatile uint8_t usbGatePulseMask                 = 0u;
+bool             prevEffGate[OLEARIA_NUM_GATES_IN] = {false, false};
+
+// Host signal telemetry (in_env + outPeak + in_trig with hysteresis & 10 ms holdoff)
 float    inEnv[OLEARIA_NUM_AUDIO_CH]         = {0.0f, 0.0f, 0.0f, 0.0f};
+float    outPeak[OLEARIA_NUM_AUDIO_CH]       = {0.0f, 0.0f, 0.0f, 0.0f};
 uint16_t inTrigHoldoff[OLEARIA_NUM_AUDIO_CH] = {0, 0, 0, 0};
 bool     inTrigArmed[OLEARIA_NUM_AUDIO_CH]   = {true, true, true, true};
 
@@ -274,8 +320,22 @@ volatile bool hostGuardrailsEnabled   = true;
 OleariaBlackboard g_blackboard = {0u, 1u, 261.6256f, 120.0f, 0u, 0u, {0, 0, 0}};
 
 // Calibrated 1V/oct parameters (loaded from QSPI settings)
-float voctScale[OLEARIA_NUM_CTRLS]  = {5.0f, 5.0f, 5.0f, 5.0f};
-float voctOffset[OLEARIA_NUM_CTRLS] = {0.0f, 0.0f, 0.0f, 0.0f};
+float                       voctScale[OLEARIA_NUM_CTRLS]  = {5.0f, 5.0f, 5.0f, 5.0f};
+float                       voctOffset[OLEARIA_NUM_CTRLS] = {0.0f, 0.0f, 0.0f, 0.0f};
+olearia::QspiSettingsStore* g_settings_ptr                = nullptr;
+volatile bool               usbDacOverride                = false;
+volatile uint16_t           usbDacCode[2]                 = {0u, 0u};
+
+// USB virtual input audio stimulus for closed-loop silicon DSP benchmarking
+volatile uint8_t usbStimMode           = olearia::UsbProto::STIM_OFF;
+volatile uint8_t usbStimChMask         = 0x03u;
+volatile float   usbStimFreqHz         = 440.0f;
+volatile float   usbStimAmp            = 0.4f;
+volatile bool    usbStimImpulsePending = false;
+float            usbStimPhase          = 0.0f;
+uint32_t         usbStimSampleCnt      = 0u;
+uint32_t         usbStimRng            = 0x12345678u;
+float            usbStimBuf[OLEARIA_NUM_AUDIO_CH][OLEARIA_MAX_BLOCK_SIZE];
 
 // Host-managed OLED screensaver
 volatile uint32_t screenSaverTimeOutMs = 30000;
@@ -386,9 +446,9 @@ size_t HostLoadFile(const char* path, void* dst, size_t max_bytes)
 
 float HostVoctToHz(float norm01)
 {
-    // Default C1 (32.7032 Hz) at 0V, 5V span -> C6 (1046.50 Hz)
-    const float volts = norm01 * voctScale[0] + voctOffset[0];
-    return 32.70319566f * powf(2.0f, volts);
+    // Default C1 (32.7032 Hz) at 0V, 5V span -> C6 (1046.50 Hz).
+    // Per-channel voctScale[i]/voctOffset[i] is applied in AudioCallback on OLEARIA_CTRL_1VOCT channels.
+    return 32.70319566f * powf(2.0f, norm01 * 5.0f);
 }
 
 bool HostReadBlackboard(OleariaBlackboard* out_bb)
@@ -674,7 +734,297 @@ bool SwitchToApplet(size_t index, bool show_toast)
     activeApplet          = loaded;
     uiState.active_header = loaded;
     ResumeAudioAfterSwap();
+    cpuLoad.Reset();
     return loaded != nullptr;
+}
+
+void UsbUiInputCallback(int16_t turns, uint8_t btn_action, void*)
+{
+    ScopedIrqBlocker lock;
+    lastUiActivityMs  = System::GetNow();
+    screenSaverActive = false;
+
+    if(turns != 0)
+        eventQueue.AddEncoderTurned(encoderMain, turns, 12);
+
+    if(btn_action == olearia::UsbProto::BTN_CLICK)
+    {
+        eventQueue.AddButtonPressed(bttnEncoder, 1, false);
+        eventQueue.AddButtonReleased(bttnEncoder);
+    }
+    else if(btn_action == olearia::UsbProto::BTN_LONG_PRESS)
+    {
+        eventQueue.AddButtonPressed(bttnEncoder, 1, true);
+    }
+}
+
+void UsbSetIoCallback(uint8_t        set_mask,
+                      uint8_t        clear_mask,
+                      const uint16_t ctrl_u16[4],
+                      uint8_t        gate_cmd,
+                      void*)
+{
+    ScopedIrqBlocker lock;
+    if((clear_mask & 0x80u) != 0u)
+    {
+        usbCtrlOverrideMask = 0u;
+        usbGateOverrideMask = 0u;
+        usbGateStateMask    = 0u;
+        usbGatePulseMask    = 0u;
+    }
+    else
+    {
+        usbCtrlOverrideMask = static_cast<uint8_t>(usbCtrlOverrideMask & ~(clear_mask & 0x0Fu));
+    }
+
+    for(int i = 0; i < OLEARIA_NUM_CTRLS; i++)
+    {
+        const uint8_t bit = static_cast<uint8_t>(1u << i);
+        if((set_mask & bit) != 0u)
+        {
+            usbCtrlVal[i]       = static_cast<float>(ctrl_u16[i]) / 65535.0f;
+            usbCtrlOrigin[i]    = lastRawAdc[i];
+            usbCtrlOverrideMask = static_cast<uint8_t>(usbCtrlOverrideMask | bit);
+            ctrlLatched[i]      = false;
+        }
+    }
+
+    if((gate_cmd & 0x80u) != 0u)
+    {
+        usbGateOverrideMask = 0u;
+        usbGateStateMask    = 0u;
+        usbGatePulseMask    = 0u;
+    }
+    else
+    {
+        if((gate_cmd & 0x40u) != 0u)
+        {
+            usbGateOverrideMask = static_cast<uint8_t>(gate_cmd & 0x03u);
+            usbGateStateMask    = static_cast<uint8_t>((gate_cmd >> 2u) & 0x03u);
+        }
+        usbGatePulseMask
+            = static_cast<uint8_t>(usbGatePulseMask | ((gate_cmd >> 4u) & 0x03u));
+    }
+}
+
+bool UsbHostActionCallback(uint8_t action, uint8_t arg, void*)
+{
+    lastUiActivityMs  = System::GetNow();
+    screenSaverActive = false;
+
+    switch(action)
+    {
+        case olearia::UsbProto::ACT_SELECT_APPLET:
+            if(arg >= appletLoader.GetCount())
+                return false;
+            uiState.requested_applet_index = static_cast<int>(arg);
+            return true;
+        case olearia::UsbProto::ACT_SET_JACK_MAP:
+            if(arg == 0u)
+            {
+                uiState.show_jack_map = false;
+                return true;
+            }
+            if(arg <= 3u)
+            {
+                uiState.show_jack_map = true;
+                uiState.jack_map_page = static_cast<uint8_t>(arg - 1u);
+                return true;
+            }
+            return false;
+        case olearia::UsbProto::ACT_RESCAN_SD:
+            uiState.requested_rescan = true;
+            return true;
+        case olearia::UsbProto::ACT_SET_TAPE_HOLD:
+            if(arg == 0u)
+                livingTape.SetFrozen(false);
+            else if(arg == 1u)
+                livingTape.SetFrozen(true);
+            else
+                livingTape.SetFrozen(!livingTape.IsFrozen());
+            return true;
+        case olearia::UsbProto::ACT_CAPTURE_SCENE:
+            if(arg >= 4u)
+                return false;
+            uiState.requested_capture_scene = static_cast<int>(arg);
+            return true;
+        case olearia::UsbProto::ACT_RECALL_SCENE:
+            if(arg >= 4u)
+                return false;
+            uiState.requested_recall_scene = static_cast<int>(arg);
+            return true;
+        case olearia::UsbProto::ACT_BOUNCE_TAPE:
+            uiState.requested_bounce_tape = true;
+            return true;
+        case olearia::UsbProto::ACT_SET_TAPE_MODE:
+            if(arg > 2u)
+                return false;
+            uiState.tape_ch_mode = arg;
+            livingTape.SetChannelMode(arg);
+            return true;
+        default:
+            return false;
+    }
+}
+
+bool UsbListAppletsCallback(uint8_t  idx,
+                            uint8_t& out_total,
+                            uint8_t& out_flags,
+                            char     out_name[22],
+                            char     out_file[24],
+                            void*)
+{
+    const size_t cnt = appletLoader.GetCount();
+    out_total        = cnt > 255u ? 255u : static_cast<uint8_t>(cnt);
+    if(idx >= cnt)
+        return false;
+    const auto& e = appletLoader.GetEntry(idx);
+    out_flags     = (e.is_builtin ? 1u : 0u) | (e.cached_bin ? 2u : 0u)
+                | ((static_cast<int>(idx) == uiState.active_index) ? 4u : 0u);
+    std::memcpy(out_name, e.display_name, 21u);
+    out_name[21] = '\0';
+    std::memcpy(out_file, e.filename, 23u);
+    out_file[23] = '\0';
+    return true;
+}
+
+size_t UsbReadTapeCallback(uint32_t frames_ago,
+                           uint16_t frame_count,
+                           uint8_t* dst,
+                           size_t   dst_cap,
+                           void*)
+{
+    if(!dst || frame_count == 0u || static_cast<size_t>(frame_count) * 8u > dst_cap)
+        return 0u;
+    OleariaLivingTapeInfo info{};
+    if(!livingTape.GetInfo(&info) || info.valid_frames == 0u)
+        return 0u;
+    if(frames_ago < frame_count || frames_ago > info.valid_frames)
+        return 0u;
+    const uint32_t start_frame = info.valid_frames - frames_ago;
+    return olearia::WavBounce::EncodeTapeChunkPcm16(info, start_frame, frame_count, dst);
+}
+
+void UsbStimulusCallback(uint8_t mode, uint8_t ch_mask, float freq_hz, float amp, void*)
+{
+    ScopedIrqBlocker lock;
+    usbStimMode           = mode <= olearia::UsbProto::STIM_NOISE ? mode : 0u;
+    usbStimChMask         = ch_mask;
+    usbStimFreqHz         = (freq_hz >= 0.0f && freq_hz <= 20000.0f) ? freq_hz : 440.0f;
+    usbStimAmp            = (amp >= 0.0f && amp <= 1.0f) ? amp : 0.4f;
+    usbStimPhase          = 0.0f;
+    usbStimSampleCnt      = 0u;
+    usbStimImpulsePending = (usbStimMode == olearia::UsbProto::STIM_IMPULSE);
+    if((ch_mask & 0x80u) != 0u)
+        cpuLoad.Reset();
+}
+
+size_t UsbVoctCalCallback(const uint8_t* req,
+                          uint16_t       req_len,
+                          uint8_t*       resp,
+                          size_t         resp_cap,
+                          bool&          out_ok,
+                          void*)
+{
+    out_ok = false;
+    if(!req || req_len < 1u)
+        return 0u;
+    const uint8_t op = req[0];
+    if(op == olearia::UsbProto::VCAL_SET_DAC)
+    {
+        if(req_len != 6u)
+            return 0u;
+        ScopedIrqBlocker lock;
+        usbDacOverride = (req[1] != 0u);
+        usbDacCode[0]
+            = static_cast<uint16_t>((static_cast<uint16_t>(req[2])
+                                     | static_cast<uint16_t>(static_cast<uint16_t>(req[3]) << 8u))
+                                    & 0x0FFFu);
+        usbDacCode[1]
+            = static_cast<uint16_t>((static_cast<uint16_t>(req[4])
+                                     | static_cast<uint16_t>(static_cast<uint16_t>(req[5]) << 8u))
+                                    & 0x0FFFu);
+        out_ok = true;
+        return 0u;
+    }
+    if(op == olearia::UsbProto::VCAL_SAVE)
+    {
+        if(req_len != 10u || !g_settings_ptr)
+            return 0u;
+        const uint8_t ch = req[1];
+        if(ch >= OLEARIA_NUM_CTRLS)
+            return 0u;
+        float scale  = 5.0f;
+        float offset = 0.0f;
+        std::memcpy(&scale, req + 2u, 4u);
+        std::memcpy(&offset, req + 6u, 4u);
+        if(!std::isfinite(scale) || !std::isfinite(offset) || scale < 2.0f || scale > 12.0f
+           || fabsf(offset) > 5.0f)
+        {
+            return 0u;
+        }
+        voctScale[ch]                            = scale;
+        voctOffset[ch]                           = offset;
+        g_settings_ptr->Data().voct_scale[ch]    = scale;
+        g_settings_ptr->Data().voct_offset[ch]   = offset;
+        usbDacOverride                           = false;
+
+        PauseAudioForSwap();
+        const bool saved = g_settings_ptr->Save();
+        ResumeAudioAfterSwap();
+        olearia::Watchdog::Pet();
+        out_ok = saved;
+        return 0u;
+    }
+    if(op == olearia::UsbProto::VCAL_GET)
+    {
+        if(!resp || resp_cap < 32u)
+            return 0u;
+        for(size_t i = 0; i < 4u; i++)
+        {
+            std::memcpy(resp + i * 4u, &voctScale[i], 4u);
+            std::memcpy(resp + 16u + i * 4u, &voctOffset[i], 4u);
+        }
+        out_ok = true;
+        return 32u;
+    }
+    return 0u;
+}
+
+size_t UsbDrainMidiCallback(uint8_t* dst, size_t dst_cap, void*)
+{
+    if(!dst || dst_cap < 9u)
+        return 0u;
+    const size_t max_entries = ((dst_cap - 1u) / 8u) < 60u ? ((dst_cap - 1u) / 8u) : 60u;
+    uint8_t      count       = 0u;
+    size_t       t           = g_midi_tap_tail;
+    const size_t h           = g_midi_tap_head;
+    __DMB();
+    while(t != h && count < max_entries)
+    {
+        const MidiTapEntry ev  = g_midi_tap[t];
+        const size_t       off = 1u + static_cast<size_t>(count) * 8u;
+        std::memcpy(dst + off, &ev.ms, 4u);
+        dst[off + 4u] = ev.status;
+        dst[off + 5u] = ev.d1;
+        dst[off + 6u] = ev.d2;
+        dst[off + 7u] = 0u;
+        count++;
+        t = (t + 1u) & (kMidiTapSize - 1u);
+    }
+    g_midi_tap_tail = t;
+    dst[0]          = count;
+    return 1u + static_cast<size_t>(count) * 8u;
+}
+
+bool UsbSaveSdCallback(const char* filename, const uint8_t* buf, size_t size, void*)
+{
+    return appletLoader.SaveAppletToSd(filename, buf, size, &olearia::Watchdog::Pet);
+}
+
+bool UsbDeleteSdCallback(const char* filename, void*)
+{
+    return appletLoader.DeleteAppletFromSd(filename);
 }
 
 OLEARIA_ITCM_TEXT void AudioCallback(AudioHandle::InputBuffer  in,
@@ -707,7 +1057,15 @@ OLEARIA_ITCM_TEXT void AudioCallback(AudioHandle::InputBuffer  in,
         lastRawAdc[i]       = raw_adc;
 
         float eff_adc = raw_adc;
-        if(ctrlLatched[i])
+        const uint8_t bit = static_cast<uint8_t>(1u << i);
+        if((usbCtrlOverrideMask & bit) != 0u)
+        {
+            if(fabsf(raw_adc - usbCtrlOrigin[i]) > 0.04f)
+                usbCtrlOverrideMask = static_cast<uint8_t>(usbCtrlOverrideMask & ~bit);
+            else
+                eff_adc = usbCtrlVal[i];
+        }
+        else if(ctrlLatched[i])
         {
             // Release pickup latch once physical knob moves > 3% from recall position
             if(fabsf(raw_adc - ctrlLatchOrigin[i]) > 0.03f)
@@ -718,7 +1076,13 @@ OLEARIA_ITCM_TEXT void AudioCallback(AudioHandle::InputBuffer  in,
 
         const uint8_t mode = app ? app->meta.params[i].mode : OLEARIA_CTRL_SMOOTH;
 
-        if(mode == OLEARIA_CTRL_RAW_CV || mode == OLEARIA_CTRL_1VOCT)
+        if(mode == OLEARIA_CTRL_1VOCT)
+        {
+            const float v_cal = eff_adc * voctScale[i] + voctOffset[i];
+            ctrl_norm[i]      = Clamp01(v_cal * 0.2f);
+            ctrlSmoothed[i]   = ctrl_norm[i];
+        }
+        else if(mode == OLEARIA_CTRL_RAW_CV)
         {
             ctrl_norm[i]    = eff_adc;
             ctrlSmoothed[i] = eff_adc;
@@ -740,16 +1104,107 @@ OLEARIA_ITCM_TEXT void AudioCallback(AudioHandle::InputBuffer  in,
         uiState.ctrl_mapped[i] = ctrl_val[i];
     }
 
-    const bool g0_state = patch.gate_input[DaisyPatch::GATE_IN_1].State();
-    const bool g1_state = patch.gate_input[DaisyPatch::GATE_IN_2].State();
-    const bool g0_trig  = patch.gate_input[DaisyPatch::GATE_IN_1].Trig();
-    const bool g1_trig  = patch.gate_input[DaisyPatch::GATE_IN_2].Trig();
+    const bool hw_g0_state = patch.gate_input[DaisyPatch::GATE_IN_1].State();
+    const bool hw_g1_state = patch.gate_input[DaisyPatch::GATE_IN_2].State();
+    const bool hw_g0_trig  = patch.gate_input[DaisyPatch::GATE_IN_1].Trig();
+    const bool hw_g1_trig  = patch.gate_input[DaisyPatch::GATE_IN_2].Trig();
+
+    const uint8_t g_pulse = usbGatePulseMask;
+    if(g_pulse != 0u)
+        usbGatePulseMask = 0u;
+    const uint8_t g_ovr = usbGateOverrideMask;
+    const uint8_t g_st  = usbGateStateMask;
+
+    const bool g0_state = ((g_pulse & 1u) != 0u)
+                          || (((g_ovr & 1u) != 0u) ? ((g_st & 1u) != 0u) : hw_g0_state);
+    const bool g1_state = ((g_pulse & 2u) != 0u)
+                          || (((g_ovr & 2u) != 0u) ? ((g_st & 2u) != 0u) : hw_g1_state);
+    const bool g0_trig  = ((g_pulse & 1u) != 0u)
+                         || (((g_ovr & 1u) != 0u) ? (g0_state && !prevEffGate[0]) : hw_g0_trig);
+    const bool g1_trig  = ((g_pulse & 2u) != 0u)
+                         || (((g_ovr & 2u) != 0u) ? (g1_state && !prevEffGate[1]) : hw_g1_trig);
+    prevEffGate[0]      = g0_state;
+    prevEffGate[1]      = g1_state;
+
     if(g1_trig && sceneDeck.IsGateAdvanceEnabled())
     {
         pendingSceneAdvance = true;
     }
     uiState.gate_in[0]  = g0_state;
     uiState.gate_in[1]  = g1_state;
+
+    // Optional USB virtual input stimulus for closed-loop silicon DSP benchmarking
+    const float*       stim_ptrs[OLEARIA_NUM_AUDIO_CH] = {usbStimBuf[0],
+                                                          usbStimBuf[1],
+                                                          usbStimBuf[2],
+                                                          usbStimBuf[3]};
+    const uint8_t      stim_mode                       = usbStimMode;
+    AudioHandle::InputBuffer eff_in                    = in;
+    if(stim_mode != olearia::UsbProto::STIM_OFF && size <= OLEARIA_MAX_BLOCK_SIZE)
+    {
+        constexpr float kTwoPi = 6.28318530717958647692f;
+        const uint8_t   cmask  = usbStimChMask;
+        const float     amp    = usbStimAmp;
+        const float     freq   = usbStimFreqHz;
+        const float     sr     = hostApi.sample_rate > 1000.0f ? hostApi.sample_rate : 48000.0f;
+        const float     dph    = freq / sr;
+        const uint32_t  period = (freq > 0.1f) ? static_cast<uint32_t>(sr / freq + 0.5f) : 0u;
+
+        for(size_t i = 0; i < size; i++)
+        {
+            float s_main = 0.0f;
+            float s_quad = 0.0f;
+            if(stim_mode == olearia::UsbProto::STIM_IMPULSE)
+            {
+                bool fire = false;
+                if(usbStimImpulsePending)
+                {
+                    usbStimImpulsePending = false;
+                    usbStimSampleCnt      = 0u;
+                    fire                  = true;
+                }
+                else if(period > 0u && (++usbStimSampleCnt >= period))
+                {
+                    usbStimSampleCnt = 0u;
+                    fire             = true;
+                }
+                s_main = fire ? amp : 0.0f;
+                s_quad = s_main;
+            }
+            else if(stim_mode == olearia::UsbProto::STIM_SINE)
+            {
+                s_main = amp * sinf(kTwoPi * usbStimPhase);
+                s_quad = amp * cosf(kTwoPi * usbStimPhase);
+                usbStimPhase += dph;
+                if(usbStimPhase >= 1.0f)
+                    usbStimPhase -= 1.0f;
+            }
+            else if(stim_mode == olearia::UsbProto::STIM_NOISE)
+            {
+                uint32_t x = usbStimRng;
+                x ^= x << 13;
+                x ^= x >> 17;
+                x ^= x << 5;
+                usbStimRng = x;
+                s_main     = amp * ((static_cast<float>(x & 0xFFFFu) / 32767.5f) - 1.0f);
+                s_quad     = s_main;
+            }
+
+            float prev_ch = 0.0f;
+            for(size_t ch = 0; ch < OLEARIA_NUM_AUDIO_CH; ch++)
+            {
+                const bool active = (cmask & static_cast<uint8_t>(1u << ch)) != 0u;
+                float      val    = 0.0f;
+                if(active)
+                    val = ((cmask & 0x40u) != 0u && (ch & 1u) != 0u) ? s_quad : s_main;
+                else if(ch > 0u && (cmask & 0x20u) != 0u)
+                    val = prev_ch; // simulate hardware IN 1->2->3->4 cascade normal
+                usbStimBuf[ch][i] = val;
+                prev_ch           = val;
+            }
+        }
+        eff_in = stim_ptrs;
+    }
 
     // Host signal telemetry: per-channel linear peak follower & transient trigger
     uint8_t in_trig[OLEARIA_NUM_AUDIO_CH] = {0, 0, 0, 0};
@@ -758,7 +1213,7 @@ OLEARIA_ITCM_TEXT void AudioCallback(AudioHandle::InputBuffer  in,
         float pk = 0.0f;
         for(size_t i = 0; i < size; i++)
         {
-            const float a = fabsf(in[ch][i]);
+            const float a = fabsf(eff_in[ch][i]);
             if(a > pk)
                 pk = a;
         }
@@ -784,7 +1239,7 @@ OLEARIA_ITCM_TEXT void AudioCallback(AudioHandle::InputBuffer  in,
         }
     }
 
-    const uint8_t patched_mask = cascadeSense.ProcessBlock(in, size);
+    const uint8_t patched_mask = cascadeSense.ProcessBlock(eff_in, size);
     uiState.in_patched_mask    = patched_mask;
 
     if(st == AudioRunState::PAUSED || !app || !app->process)
@@ -794,10 +1249,21 @@ OLEARIA_ITCM_TEXT void AudioCallback(AudioHandle::InputBuffer  in,
             for(size_t i = 0; i < size; i++)
                 out[ch][i] = 0.0f;
         }
-        WriteDualDacFast(0.0f, 0.0f);
+        if(usbDacOverride)
+        {
+            DAC1->DHR12RD
+                = (static_cast<uint32_t>(usbDacCode[1] & 0x0FFFu) << 16u)
+                  | static_cast<uint32_t>(usbDacCode[0] & 0x0FFFu);
+            uiState.cv_out[0] = static_cast<float>(usbDacCode[0]) / 4095.0f;
+            uiState.cv_out[1] = static_cast<float>(usbDacCode[1]) / 4095.0f;
+        }
+        else
+        {
+            WriteDualDacFast(0.0f, 0.0f);
+            uiState.cv_out[0] = 0.0f;
+            uiState.cv_out[1] = 0.0f;
+        }
         patch.gate_output.Write(false);
-        uiState.cv_out[0] = 0.0f;
-        uiState.cv_out[1] = 0.0f;
         uiState.gate_out  = false;
         cpuLoad.OnBlockEnd();
         return;
@@ -811,7 +1277,7 @@ OLEARIA_ITCM_TEXT void AudioCallback(AudioHandle::InputBuffer  in,
     }
 
     OleariaAudioFrame frame;
-    frame.in           = in;
+    frame.in           = eff_in;
     frame.out          = out;
     frame.size         = size;
     for(int i = 0; i < OLEARIA_NUM_CTRLS; i++)
@@ -896,8 +1362,20 @@ OLEARIA_ITCM_TEXT void AudioCallback(AudioHandle::InputBuffer  in,
         }
     }
 
-    // Record post-guardrail, pre-fade audio into MPU-protected Living Tape
-    livingTape.RecordBlockIsr(in, out, size);
+    // Record post-guardrail, pre-fade audio into MPU-protected Living Tape & track output peak
+    livingTape.RecordBlockIsr(eff_in, out, size);
+    for(size_t ch = 0; ch < OLEARIA_NUM_AUDIO_CH; ch++)
+    {
+        float pk = 0.0f;
+        for(size_t i = 0; i < size; i++)
+        {
+            const float a = fabsf(out[ch][i]);
+            if(a > pk)
+                pk = a;
+        }
+        const float coeff = (pk > outPeak[ch]) ? 0.50f : 0.004f;
+        outPeak[ch] += coeff * (pk - outPeak[ch]);
+    }
 
     // Apply click-free fade envelope during applet swaps
     float gain = 1.0f;
@@ -952,10 +1430,21 @@ OLEARIA_ITCM_TEXT void AudioCallback(AudioHandle::InputBuffer  in,
     const bool  gate_hi = owns_go ? (frame.gate_out != 0u)
                                   : ((host_clk.running != 0u) && (host_clk.phase < 0.5f));
 
-    WriteDualDacFast(cv0, cv1);
+    if(usbDacOverride)
+    {
+        DAC1->DHR12RD
+            = (static_cast<uint32_t>(usbDacCode[1] & 0x0FFFu) << 16u)
+              | static_cast<uint32_t>(usbDacCode[0] & 0x0FFFu);
+        uiState.cv_out[0] = static_cast<float>(usbDacCode[0]) / 4095.0f;
+        uiState.cv_out[1] = static_cast<float>(usbDacCode[1]) / 4095.0f;
+    }
+    else
+    {
+        WriteDualDacFast(cv0, cv1);
+        uiState.cv_out[0] = cv0;
+        uiState.cv_out[1] = cv1;
+    }
     patch.gate_output.Write(gate_hi);
-    uiState.cv_out[0] = cv0;
-    uiState.cv_out[1] = cv1;
     uiState.gate_out  = gate_hi;
 
     cpuLoad.OnBlockEnd();
@@ -1017,6 +1506,7 @@ int main(void)
     // 7. Load power-loss atomic A/B QSPI settings (with D-Cache invalidation & CRC-32)
     olearia::QspiSettingsStore settings(patch.seed.qspi);
     settings.Init();
+    g_settings_ptr             = &settings;
     screenSaverTimeOutMs       = settings.Data().screensaver_timeout_ms;
     hostGuardrailsEnabled      = (settings.Data().guardrails_enabled != 0u);
     uiState.screensaver_ms     = screenSaverTimeOutMs;
@@ -1071,9 +1561,18 @@ int main(void)
     // Start independent hardware watchdog (~2 s timeout) after first applet is running
     olearia::Watchdog::Start(1000u);
 
-    // Initialize internal USB-CDC for .olr hot-loading, OLED capture & MIDI bench testing
+    // Initialize internal USB-CDC for .olr hot-loading, OLED capture & HIL automation
     usbService.SetOledFramebuffer(oledCanvas.GetBuffer());
     usbService.SetMidiHandler(&UsbMidiInjectCallback);
+    usbService.SetUiInputHandler(&UsbUiInputCallback);
+    usbService.SetIoHandler(&UsbSetIoCallback);
+    usbService.SetHostActionHandler(&UsbHostActionCallback);
+    usbService.SetListAppletsHandler(&UsbListAppletsCallback);
+    usbService.SetReadTapeHandler(&UsbReadTapeCallback);
+    usbService.SetStimulusHandler(&UsbStimulusCallback);
+    usbService.SetVoctCalHandler(&UsbVoctCalCallback);
+    usbService.SetDrainMidiHandler(&UsbDrainMidiCallback);
+    usbService.SetSdHandlers(&UsbSaveSdCallback, &UsbDeleteSdCallback);
     patch.seed.usb_handle.Init(UsbHandle::FS_INTERNAL);
     patch.seed.usb_handle.SetReceiveCallback(&UsbRxCallback, UsbHandle::FS_INTERNAL);
 #if defined(OTG_FS_IRQn)
@@ -1118,15 +1617,60 @@ int main(void)
             }
             g_usb_rx_tail = t;
 
-            olearia::UsbService::StatusSnapshot st{};
-            st.cpu_pct = static_cast<uint8_t>(cpuLoad.GetAvgCpuLoad() * 100.0f + 0.5f);
-            st.active_index
+            const float avg_cpu = cpuLoad.GetAvgCpuLoad();
+            const float max_cpu = cpuLoad.GetMaxCpuLoad();
+            const uint8_t act_idx
                 = uiState.active_index >= 0 ? static_cast<uint8_t>(uiState.active_index) : 0u;
-            st.flags = (appletLoader.IsSdMounted() ? 1u : 0u)
-                       | (safePassthroughMode ? 2u : 0u)
-                       | (livingTape.IsFrozen() ? 4u : 0u);
+            const uint8_t base_flags = (appletLoader.IsSdMounted() ? 1u : 0u)
+                                       | (safePassthroughMode ? 2u : 0u)
+                                       | (livingTape.IsFrozen() ? 4u : 0u);
+
+            olearia::UsbService::StatusSnapshot st{};
+            st.cpu_pct         = static_cast<uint8_t>(avg_cpu * 100.0f + 0.5f);
+            st.active_index    = act_idx;
+            st.flags           = base_flags;
             st.in_patched_mask = uiState.in_patched_mask;
             usbService.SetStatus(st);
+
+            olearia::UsbService::TelemetrySnapshot tel{};
+            tel.cpu_permille     = static_cast<uint16_t>(avg_cpu * 1000.0f + 0.5f);
+            tel.cpu_max_permille = static_cast<uint16_t>(max_cpu * 1000.0f + 0.5f);
+            tel.active_index = act_idx;
+            const size_t acnt = appletLoader.GetCount();
+            tel.applet_count = acnt > 255u ? 255u : static_cast<uint8_t>(acnt);
+            tel.sys_flags    = base_flags | (uiState.show_jack_map ? 8u : 0u)
+                            | (screenSaverActive ? 16u : 0u)
+                            | (sceneDeck.IsGateAdvanceEnabled() ? 32u : 0u);
+            tel.jack_map_page   = uiState.jack_map_page;
+            tel.in_patched_mask = uiState.in_patched_mask;
+            tel.gate_bits       = (uiState.gate_in[0] ? 1u : 0u) | (uiState.gate_in[1] ? 2u : 0u)
+                            | (uiState.gate_out ? 4u : 0u)
+                            | static_cast<uint8_t>((usbCtrlOverrideMask & 0x0Fu) << 4u);
+            for(int i = 0; i < 4; i++)
+            {
+                tel.ctrl_raw[i]    = lastRawAdc[i];
+                tel.ctrl_norm[i]   = uiState.ctrl_values[i];
+                tel.ctrl_mapped[i] = uiState.ctrl_mapped[i];
+                tel.in_env[i]      = uiState.in_env[i];
+                tel.out_peak[i]    = outPeak[i];
+            }
+            tel.cv_out[0]     = uiState.cv_out[0];
+            tel.cv_out[1]     = uiState.cv_out[1];
+            tel.bpm           = hostSidecars.GetBpm();
+            tel.midi_rx_count = g_midi_rx_count;
+            tel.last_midi[0]  = g_last_midi[0];
+            tel.last_midi[1]  = g_last_midi[1];
+            tel.last_midi[2]  = g_last_midi[2];
+            tel.clock_running = hostSidecars.IsRunning() ? 1u : 0u;
+            const OleariaAppletHeader* cur_hdr
+                = const_cast<const OleariaAppletHeader*>(activeApplet);
+            if(cur_hdr)
+            {
+                std::memcpy(tel.applet_name, cur_hdr->meta.name, 23u);
+                tel.applet_name[23] = '\0';
+            }
+            usbService.SetTelemetry(tel);
+
             usbService.FeedBytes(chunk, got);
         }
 
@@ -1167,6 +1711,7 @@ int main(void)
             activeApplet          = loaded;
             uiState.active_header = loaded;
             ResumeAudioAfterSwap();
+            cpuLoad.Reset();
             olearia::Watchdog::Pet();
         }
 

@@ -451,6 +451,153 @@ void TestUsbService()
     CHECK(DecodeFirstResponse(tx, resp) && resp.cmd == olearia::UsbProto::RESP_OK && resp.len == 1u
           && resp.payload[0] == 2u);
     CHECK(mcap.count == 6u && std::memcmp(mcap.bytes, midi_pay, 6u) == 0);
+
+    // Virtual UI input (CMD_UI_INPUT)
+    struct UiCap
+    {
+        int16_t turns = 0;
+        uint8_t btn   = 0u;
+    } ucap;
+    svc.SetUiInputHandler(
+        [](int16_t turns, uint8_t btn, void* u) {
+            auto* c  = static_cast<UiCap*>(u);
+            c->turns = turns;
+            c->btn   = btn;
+        },
+        &ucap);
+    const uint8_t ui_pay[3] = {0xFEu, 0xFFu, olearia::UsbProto::BTN_CLICK}; // -2 turns + click
+    n = olearia::UsbProto::EncodeFrame(
+        olearia::UsbProto::CMD_UI_INPUT, 12u, ui_pay, sizeof(ui_pay), wire, sizeof(wire));
+    tx.clear();
+    svc.FeedBytes(wire, n);
+    CHECK(DecodeFirstResponse(tx, resp) && resp.cmd == olearia::UsbProto::RESP_OK);
+    CHECK(ucap.turns == -2 && ucap.btn == olearia::UsbProto::BTN_CLICK);
+
+    // Virtual CTRL/Gate override (CMD_SET_IO)
+    struct IoCap
+    {
+        uint8_t  set_m = 0u;
+        uint16_t c0    = 0u;
+        uint8_t  gcmd  = 0u;
+    } icap;
+    svc.SetIoHandler(
+        [](uint8_t sm, uint8_t, const uint16_t cu[4], uint8_t gc, void* u) {
+            auto* c  = static_cast<IoCap*>(u);
+            c->set_m = sm;
+            c->c0    = cu[0];
+            c->gcmd  = gc;
+        },
+        &icap);
+    const uint8_t io_pay[11] = {0x01u, 0x00u, 0x00u, 0x80u, 0, 0, 0, 0, 0, 0, 0x10u};
+    n = olearia::UsbProto::EncodeFrame(
+        olearia::UsbProto::CMD_SET_IO, 13u, io_pay, sizeof(io_pay), wire, sizeof(wire));
+    tx.clear();
+    svc.FeedBytes(wire, n);
+    CHECK(DecodeFirstResponse(tx, resp) && resp.cmd == olearia::UsbProto::RESP_OK);
+    CHECK(icap.set_m == 0x01u && icap.c0 == 0x8000u && icap.gcmd == 0x10u);
+
+    // Applet list + Host action + Telemetry + Stimulus + VoctCal + SD save/delete
+    svc.SetListAppletsHandler(
+        [](uint8_t idx, uint8_t& total, uint8_t& flags, char out_name[22], char out_file[24], void*) -> bool {
+            total = 2u;
+            if(idx >= 2u)
+                return false;
+            flags = (idx == 0u) ? 0x05u : 0x00u;
+            std::strcpy(out_name, (idx == 0u) ? "Reverb" : "TapeDelay");
+            std::strcpy(out_file, (idx == 0u) ? "builtin" : "tape_delay.olr");
+            return true;
+        });
+    n = olearia::UsbProto::EncodeFrame(olearia::UsbProto::CMD_LIST_APPLETS, 14u, nullptr, 0u, wire, sizeof(wire));
+    tx.clear();
+    svc.FeedBytes(wire, n);
+    CHECK(DecodeFirstResponse(tx, resp) && resp.cmd == olearia::UsbProto::RESP_OK
+          && resp.len == (2u + 2u * olearia::UsbService::kAppletEntrySize)
+          && resp.payload[0] == 2u && resp.payload[1] == 2u);
+
+    olearia::UsbService::TelemetrySnapshot tel{};
+    tel.cpu_permille     = 145u;
+    tel.cpu_max_permille = 210u;
+    tel.active_index     = 1u;
+    tel.applet_count     = 7u;
+    tel.bpm              = 128.0f;
+    std::strcpy(tel.applet_name, "TapeDelay");
+    svc.SetTelemetry(tel);
+    n = olearia::UsbProto::EncodeFrame(olearia::UsbProto::CMD_TELEMETRY, 15u, nullptr, 0u, wire, sizeof(wire));
+    tx.clear();
+    svc.FeedBytes(wire, n);
+    CHECK(DecodeFirstResponse(tx, resp) && resp.cmd == olearia::UsbProto::RESP_OK
+          && resp.len == olearia::UsbService::kTelemetryBytes
+          && resp.payload[4] == 1u && resp.payload[5] == 7u);
+
+    struct StimCap
+    {
+        uint8_t mode = 0u;
+        float   freq = 0.0f;
+    } scap;
+    svc.SetStimulusHandler(
+        [](uint8_t mode, uint8_t, float freq, float, void* u) {
+            auto* c = static_cast<StimCap*>(u);
+            c->mode = mode;
+            c->freq = freq;
+        },
+        &scap);
+    uint8_t stim_pay[10] = {olearia::UsbProto::STIM_SINE, 0x21u};
+    const float f440     = 440.0f;
+    const float a05      = 0.5f;
+    std::memcpy(stim_pay + 2u, &f440, 4u);
+    std::memcpy(stim_pay + 6u, &a05, 4u);
+    n = olearia::UsbProto::EncodeFrame(
+        olearia::UsbProto::CMD_SET_STIMULUS, 16u, stim_pay, sizeof(stim_pay), wire, sizeof(wire));
+    tx.clear();
+    svc.FeedBytes(wire, n);
+    CHECK(DecodeFirstResponse(tx, resp) && resp.cmd == olearia::UsbProto::RESP_OK
+          && scap.mode == olearia::UsbProto::STIM_SINE && fabsf(scap.freq - 440.0f) < 1e-4f);
+
+    struct SdCap
+    {
+        char   saved[32]   = {0};
+        char   deleted[32] = {0};
+        size_t sz          = 0u;
+    } sdcap;
+    svc.SetSdHandlers(
+        [](const char* fn, const uint8_t*, size_t s, void* u) -> bool {
+            auto* c = static_cast<SdCap*>(u);
+            std::strncpy(c->saved, fn, sizeof(c->saved) - 1u);
+            c->sz = s;
+            return true;
+        },
+        [](const char* fn, void* u) -> bool {
+            auto* c = static_cast<SdCap*>(u);
+            std::strncpy(c->deleted, fn, sizeof(c->deleted) - 1u);
+            return true;
+        },
+        &sdcap);
+
+    uint8_t begin_named[40] = {0};
+    std::memcpy(begin_named, &sz, 4u);
+    std::memcpy(begin_named + 4u, &crc, 4u);
+    std::strcpy(reinterpret_cast<char*>(begin_named + 8u), "tape_delay.olr");
+    n = olearia::UsbProto::EncodeFrame(
+        olearia::UsbProto::CMD_UPLOAD_BEGIN, 17u, begin_named, sizeof(begin_named), wire, sizeof(wire));
+    svc.FeedBytes(wire, n);
+    n = olearia::UsbProto::EncodeFrame(
+        olearia::UsbProto::CMD_UPLOAD_CHUNK, 18u, chunk, sizeof(chunk), wire, sizeof(wire));
+    svc.FeedBytes(wire, n);
+    n = olearia::UsbProto::EncodeFrame(olearia::UsbProto::CMD_UPLOAD_END, 19u, nullptr, 0u, wire, sizeof(wire));
+    svc.FeedBytes(wire, n);
+    n = olearia::UsbProto::EncodeFrame(olearia::UsbProto::CMD_SAVE_SD, 20u, nullptr, 0u, wire, sizeof(wire));
+    tx.clear();
+    svc.FeedBytes(wire, n);
+    CHECK(DecodeFirstResponse(tx, resp) && resp.cmd == olearia::UsbProto::RESP_OK
+          && std::strcmp(sdcap.saved, "tape_delay.olr") == 0 && sdcap.sz == sizeof(blob));
+
+    const char* del_name = "compat_trem.olr";
+    n = olearia::UsbProto::EncodeFrame(
+        olearia::UsbProto::CMD_DELETE_SD, 21u, reinterpret_cast<const uint8_t*>(del_name), 15u, wire, sizeof(wire));
+    tx.clear();
+    svc.FeedBytes(wire, n);
+    CHECK(DecodeFirstResponse(tx, resp) && resp.cmd == olearia::UsbProto::RESP_OK
+          && std::strcmp(sdcap.deleted, "compat_trem.olr") == 0);
 }
 
 void TestCascadeSense()

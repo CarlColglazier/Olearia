@@ -40,12 +40,58 @@ namespace UsbProto
         CMD_GET_CRASH    = 0x03u,
         CMD_GET_OLED     = 0x04u,
         CMD_INJECT_MIDI  = 0x05u,
+        CMD_UI_INPUT     = 0x06u,
+        CMD_SET_IO       = 0x07u,
+        CMD_HOST_ACTION  = 0x08u,
+        CMD_LIST_APPLETS = 0x09u,
+        CMD_TELEMETRY    = 0x0Au,
+        CMD_READ_TAPE    = 0x0Bu,
+        CMD_SET_STIMULUS = 0x0Cu,
+        CMD_VOCT_CAL     = 0x0Du,
+        CMD_DRAIN_MIDI   = 0x0Eu,
         CMD_UPLOAD_BEGIN = 0x10u,
         CMD_UPLOAD_CHUNK = 0x11u,
         CMD_UPLOAD_END   = 0x12u,
         CMD_RUN_HOT      = 0x13u,
+        CMD_SAVE_SD      = 0x14u,
+        CMD_DELETE_SD    = 0x15u,
         RESP_OK          = 0x80u,
         RESP_ERR         = 0x81u,
+    };
+
+    enum StimMode : uint8_t
+    {
+        STIM_OFF     = 0u,
+        STIM_SILENCE = 1u,
+        STIM_IMPULSE = 2u,
+        STIM_SINE    = 3u,
+        STIM_NOISE   = 4u,
+    };
+
+    enum VoctCalOp : uint8_t
+    {
+        VCAL_SET_DAC = 0u,
+        VCAL_SAVE    = 1u,
+        VCAL_GET     = 2u,
+    };
+
+    enum BtnAction : uint8_t
+    {
+        BTN_NONE       = 0u,
+        BTN_CLICK      = 1u,
+        BTN_LONG_PRESS = 2u,
+    };
+
+    enum HostAction : uint8_t
+    {
+        ACT_SELECT_APPLET = 1u,
+        ACT_SET_JACK_MAP  = 2u, // arg: 0=HUD, 1..3=Jack Map page 1..3
+        ACT_RESCAN_SD     = 3u,
+        ACT_SET_TAPE_HOLD = 4u, // arg: 0=rec, 1=hold, 2=toggle
+        ACT_CAPTURE_SCENE = 5u, // arg: 0..3
+        ACT_RECALL_SCENE  = 6u, // arg: 0..3
+        ACT_BOUNCE_TAPE   = 7u,
+        ACT_SET_TAPE_MODE = 8u, // arg: 0=DRY+WET, 1=QUAD_IN, 2=QUAD_OUT
     };
 
     enum Err : uint8_t
@@ -203,6 +249,7 @@ namespace UsbProto
         HotUploadReceiver(uint8_t* dst, size_t cap)
         : dst_(dst), cap_(cap), active_(false), expected_size_(0u), expected_crc_(0u), received_(0u)
         {
+            std::memset(filename_, 0, sizeof(filename_));
         }
 
         uint8_t HandleCommand(const Frame& f)
@@ -221,6 +268,12 @@ namespace UsbProto
                                      | (static_cast<uint32_t>(f.payload[7]) << 24u);
                 if(!dst_ || sz == 0u || sz > cap_)
                     return ERR_TOO_LARGE;
+                std::memset(filename_, 0, sizeof(filename_));
+                if(f.len > 8u)
+                {
+                    const size_t nlen = (f.len - 8u) < 31u ? static_cast<size_t>(f.len - 8u) : 31u;
+                    std::memcpy(filename_, f.payload + 8u, nlen);
+                }
                 expected_size_ = sz;
                 expected_crc_  = crc;
                 received_      = 0u;
@@ -260,8 +313,10 @@ namespace UsbProto
             return ERR_BAD_CMD;
         }
 
-        bool   IsComplete() const { return !active_ && expected_size_ > 0u && received_ == expected_size_; }
-        size_t GetUploadedSize() const { return received_; }
+        bool           IsComplete() const { return !active_ && expected_size_ > 0u && received_ == expected_size_; }
+        size_t         GetUploadedSize() const { return received_; }
+        const uint8_t* GetBuffer() const { return dst_; }
+        const char*    GetFilename() const { return filename_; }
 
       private:
         uint8_t* dst_;
@@ -270,6 +325,7 @@ namespace UsbProto
         uint32_t expected_size_;
         uint32_t expected_crc_;
         size_t   received_;
+        char     filename_[32];
     };
 
 } // namespace UsbProto
