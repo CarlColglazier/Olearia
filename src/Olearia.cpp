@@ -76,7 +76,8 @@ olearia::SdramArena     sdramArena(g_sdram.scratch_arena, sizeof(g_sdram.scratch
 olearia::AppletLoader   appletLoader;
 olearia::RuntimeUiState   uiState;
 olearia::SceneSidecarPage sceneSidecarPage(uiState);
-olearia::SettingsPage     settingsPage(uiState);
+olearia::CalKnobsPage     calKnobsPage(uiState);
+olearia::SettingsPage     settingsPage(uiState, calKnobsPage);
 olearia::BrowserPage      browserPage(uiState, sceneSidecarPage, settingsPage);
 olearia::HudPage          hudPage(uiState, browserPage);
 
@@ -322,6 +323,9 @@ OleariaBlackboard g_blackboard = {0u, 1u, 261.6256f, 120.0f, 0u, 0u, {0, 0, 0}};
 // Calibrated 1V/oct parameters (loaded from QSPI settings)
 float                       voctScale[OLEARIA_NUM_CTRLS]  = {5.0f, 5.0f, 5.0f, 5.0f};
 float                       voctOffset[OLEARIA_NUM_CTRLS] = {0.0f, 0.0f, 0.0f, 0.0f};
+// Calibrated knob/CV endpoints (loaded from QSPI settings)
+float                       ctrlMin[OLEARIA_NUM_CTRLS]    = {0.0f, 0.0f, 0.0f, 0.0f};
+float                       ctrlMax[OLEARIA_NUM_CTRLS]    = {1.0f, 1.0f, 1.0f, 1.0f};
 olearia::QspiSettingsStore* g_settings_ptr                = nullptr;
 volatile bool               usbDacOverride                = false;
 volatile uint16_t           usbDacCode[2]                 = {0u, 0u};
@@ -1055,6 +1059,7 @@ OLEARIA_ITCM_TEXT void AudioCallback(AudioHandle::InputBuffer  in,
         // Daisy Patch CTRL hardware is inverted (flip = true)
         const float raw_adc = Clamp01(1.0f - patch.controls[i].GetRawFloat());
         lastRawAdc[i]       = raw_adc;
+        uiState.ctrl_raw[i] = raw_adc;
 
         float eff_adc = raw_adc;
         const uint8_t bit = static_cast<uint8_t>(1u << i);
@@ -1082,16 +1087,21 @@ OLEARIA_ITCM_TEXT void AudioCallback(AudioHandle::InputBuffer  in,
             ctrl_norm[i]      = Clamp01(v_cal * 0.2f);
             ctrlSmoothed[i]   = ctrl_norm[i];
         }
-        else if(mode == OLEARIA_CTRL_RAW_CV)
-        {
-            ctrl_norm[i]    = eff_adc;
-            ctrlSmoothed[i] = eff_adc;
-        }
         else
         {
-            // Single-stage 1-pole LPF (~1.3 ms @ 3 kHz block rate)
-            ctrlSmoothed[i] += 0.25f * (eff_adc - ctrlSmoothed[i]);
-            ctrl_norm[i] = ctrlSmoothed[i];
+            const float span    = ctrlMax[i] - ctrlMin[i];
+            const float cal_adc = (span > 0.1f) ? Clamp01((eff_adc - ctrlMin[i]) / span) : eff_adc;
+            if(mode == OLEARIA_CTRL_RAW_CV)
+            {
+                ctrl_norm[i]    = cal_adc;
+                ctrlSmoothed[i] = cal_adc;
+            }
+            else
+            {
+                // Single-stage 1-pole LPF (~1.3 ms @ 3 kHz block rate)
+                ctrlSmoothed[i] += 0.25f * (cal_adc - ctrlSmoothed[i]);
+                ctrl_norm[i] = ctrlSmoothed[i];
+            }
         }
 
         // Apply optional internal Host Sidecar modulation onto CTRL
@@ -1514,8 +1524,22 @@ int main(void)
     uiState.tape_ch_mode       = settings.Data().tape_ch_mode;
     for(int i = 0; i < OLEARIA_NUM_CTRLS; i++)
     {
-        voctScale[i]  = settings.Data().voct_scale[i];
-        voctOffset[i] = settings.Data().voct_offset[i];
+        voctScale[i]        = settings.Data().voct_scale[i];
+        voctOffset[i]       = settings.Data().voct_offset[i];
+        const float lo      = settings.Data().ctrl_min[i];
+        const float hi      = settings.Data().ctrl_max[i];
+        if(std::isfinite(lo) && std::isfinite(hi) && lo >= 0.0f && hi <= 1.0f && (hi - lo) >= 0.40f)
+        {
+            ctrlMin[i] = lo;
+            ctrlMax[i] = hi;
+        }
+        else
+        {
+            ctrlMin[i] = 0.0f;
+            ctrlMax[i] = 1.0f;
+        }
+        uiState.ctrl_min[i] = ctrlMin[i];
+        uiState.ctrl_max[i] = ctrlMax[i];
     }
 
     // 8. Initialize 24 MiB Living Tape & 8 MiB SDRAM Hot Bank (reserve top 512 KB for USB upload)
@@ -1800,6 +1824,24 @@ int main(void)
                     uiState.ShowToast("Bounce failed!");
                 }
             }
+        }
+
+        if(uiState.requested_save_ctrl_cal)
+        {
+            uiState.requested_save_ctrl_cal = false;
+            for(int i = 0; i < OLEARIA_NUM_CTRLS; i++)
+            {
+                ctrlMin[i]                    = uiState.ctrl_min[i];
+                ctrlMax[i]                    = uiState.ctrl_max[i];
+                settings.Data().ctrl_min[i]   = ctrlMin[i];
+                settings.Data().ctrl_max[i]   = ctrlMax[i];
+            }
+
+            PauseAudioForSwap();
+            const bool saved = settings.Save();
+            ResumeAudioAfterSwap();
+            olearia::Watchdog::Pet();
+            uiState.ShowToast(saved ? "Knobs calibrated!" : "Save failed!");
         }
 
         if(uiState.requested_apply_settings)

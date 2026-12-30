@@ -27,8 +27,11 @@ struct RuntimeUiState
     SceneDeck*                 scene_deck      = nullptr;
     HostSidecars*              sidecars        = nullptr;
     int                        active_index    = 0;
+    volatile float             ctrl_raw[4]     = {0.0f, 0.0f, 0.0f, 0.0f};
     volatile float             ctrl_values[4]  = {0.0f, 0.0f, 0.0f, 0.0f};
     volatile float             ctrl_mapped[4]  = {0.0f, 0.0f, 0.0f, 0.0f};
+    float                      ctrl_min[4]     = {0.0f, 0.0f, 0.0f, 0.0f};
+    float                      ctrl_max[4]     = {1.0f, 1.0f, 1.0f, 1.0f};
     volatile float             in_env[4]       = {0.0f, 0.0f, 0.0f, 0.0f};
     volatile bool              gate_in[2]      = {false, false};
     volatile float             cv_out[2]       = {0.0f, 0.0f};
@@ -54,6 +57,7 @@ struct RuntimeUiState
     volatile bool requested_toggle_gate_adv = false;
     volatile bool requested_apply_settings = false;
     volatile bool requested_bounce_tape    = false;
+    volatile bool requested_save_ctrl_cal  = false;
 
     // Toast notification banner
     char     toast_msg[32]   = {0};
@@ -352,10 +356,154 @@ class SceneSidecarPage : public daisy::UiPage
     bool            editing_;
 };
 
+class CalKnobsPage : public daisy::UiPage
+{
+  public:
+    explicit CalKnobsPage(RuntimeUiState& state) : state_(state), step_(0)
+    {
+        for(int i = 0; i < 4; i++)
+        {
+            avg_raw_[i] = 0.0f;
+            ccw_raw_[i] = 0.0f;
+        }
+    }
+
+    void OnShow() override
+    {
+        step_ = 0;
+        for(int i = 0; i < 4; i++)
+        {
+            avg_raw_[i] = state_.ctrl_raw[i];
+            ccw_raw_[i] = 0.0f;
+        }
+        if(state_.living_tape)
+            state_.living_tape->EnterMenuAutoHold();
+    }
+
+    void OnHide() override
+    {
+        if(state_.living_tape)
+            state_.living_tape->ExitMenuAutoHold();
+    }
+
+    bool OnOkayButton(uint8_t numberOfPresses, bool isRetriggering) override
+    {
+        if(numberOfPresses == 0)
+            return true;
+
+        if(isRetriggering)
+        {
+            state_.ShowToast("Cal cancelled");
+            Close();
+            return true;
+        }
+
+        if(step_ == 0)
+        {
+            for(int i = 0; i < 4; i++)
+                ccw_raw_[i] = avg_raw_[i];
+            step_ = 1;
+            return true;
+        }
+
+        // Validate span on all 4 channels before committing
+        float next_min[4];
+        float next_max[4];
+        for(int i = 0; i < 4; i++)
+        {
+            const float cw_val = avg_raw_[i];
+            const float span   = cw_val - ccw_raw_[i];
+            if(span < 0.50f)
+            {
+                state_.ShowToast("Range too small!");
+                Close();
+                return true;
+            }
+            // Small 0.4% inward margin so parked knobs hold solid 0% / 100%
+            float lo = ccw_raw_[i] + 0.004f;
+            float hi = cw_val - 0.004f;
+            if(lo < 0.0f)
+                lo = 0.0f;
+            if(hi > 1.0f)
+                hi = 1.0f;
+            if(hi - lo < 0.40f)
+            {
+                state_.ShowToast("Range too small!");
+                Close();
+                return true;
+            }
+            next_min[i] = lo;
+            next_max[i] = hi;
+        }
+
+        for(int i = 0; i < 4; i++)
+        {
+            state_.ctrl_min[i] = next_min[i];
+            state_.ctrl_max[i] = next_max[i];
+        }
+        state_.requested_save_ctrl_cal = true;
+        Close();
+        return true;
+    }
+
+    void Draw(const daisy::UiCanvasDescriptor& canvas) override
+    {
+        if(canvas.id_ != canvasOledDisplay)
+            return;
+
+        // Smooth live raw ADC readings while the page is displayed
+        for(int i = 0; i < 4; i++)
+            avg_raw_[i] += 0.25f * (state_.ctrl_raw[i] - avg_raw_[i]);
+
+        auto& display = *reinterpret_cast<OledDisplayType*>(canvas.handle_);
+        display.DrawRect(0, 0, 127, 10, true, true);
+        display.SetCursor(2, 2);
+        display.WriteString(step_ == 0 ? "CAL KNOBS 1/2" : "CAL KNOBS 2/2", Font_6x8, false);
+
+        display.SetCursor(2, 14);
+        display.WriteString(step_ == 0 ? "Unplug CV, turn CCW" : "Turn all knobs CW", Font_6x8, true);
+
+        for(int i = 0; i < 4; i++)
+        {
+            const int x   = (i % 2) * 64 + 2;
+            const int y   = 27 + (i / 2) * 11;
+            int       pct = static_cast<int>(avg_raw_[i] * 100.0f + 0.5f);
+            if(pct < 0)
+                pct = 0;
+            if(pct > 100)
+                pct = 100;
+
+            daisy::FixedCapStr<12> cell;
+            cell.Append("C");
+            cell.AppendInt(i + 1);
+            cell.Append(": ");
+            cell.AppendInt(pct);
+            cell.Append("%");
+            display.SetCursor(x, y);
+            display.WriteString(cell.Cstr(), Font_6x8, true);
+        }
+
+        display.DrawLine(0, 52, 127, 52, true);
+        display.SetCursor(2, 55);
+        display.WriteString(step_ == 0 ? "Click=Set  Hold=Exit" : "Click=Save Hold=Exit",
+                            Font_6x8,
+                            true);
+    }
+
+  private:
+    RuntimeUiState& state_;
+    int             step_;
+    float           avg_raw_[4];
+    float           ccw_raw_[4];
+};
+
 class SettingsPage : public daisy::UiPage
 {
   public:
-    explicit SettingsPage(RuntimeUiState& state) : state_(state), cursor_(0) {}
+    SettingsPage(RuntimeUiState& state, CalKnobsPage& cal_page)
+    : state_(state), cal_page_(cal_page), cursor_(0), scroll_(0)
+    {
+    }
 
     void OnShow() override
     {
@@ -376,6 +524,10 @@ class SettingsPage : public daisy::UiPage
             cursor_ = 0;
         if(cursor_ >= kTotalRows)
             cursor_ = kTotalRows - 1;
+        if(cursor_ < scroll_)
+            scroll_ = cursor_;
+        if(cursor_ >= scroll_ + kVisibleRows)
+            scroll_ = cursor_ - kVisibleRows + 1;
         return true;
     }
 
@@ -415,6 +567,11 @@ class SettingsPage : public daisy::UiPage
             state_.tape_ch_mode = (state_.tape_ch_mode == 0u) ? 1u : 0u;
             state_.requested_apply_settings = true;
         }
+        else if(cursor_ == kRowCalKnobs)
+        {
+            if(GetParentUI())
+                GetParentUI()->OpenPage(cal_page_);
+        }
         else if(cursor_ == kRowSave)
         {
             state_.requested_apply_settings = true;
@@ -438,9 +595,13 @@ class SettingsPage : public daisy::UiPage
         display.SetCursor(2, 2);
         display.WriteString("HOST SETTINGS", Font_6x8, false);
 
-        for(int idx = 0; idx < kTotalRows; idx++)
+        for(int vis = 0; vis < kVisibleRows; vis++)
         {
-            const int  y   = 13 + idx * 10;
+            const int idx = scroll_ + vis;
+            if(idx >= kTotalRows)
+                break;
+
+            const int  y   = 13 + vis * 10;
             const bool sel = (idx == cursor_);
             if(sel)
                 display.DrawRect(0, y - 1, 127, y + 8, true, true);
@@ -471,6 +632,10 @@ class SettingsPage : public daisy::UiPage
             {
                 line.Append(state_.tape_ch_mode == 0u ? " Tape: DRY+WET" : " Tape: QUAD IN");
             }
+            else if(idx == kRowCalKnobs)
+            {
+                line.Append(" [Cal Knobs]");
+            }
             else if(idx == kRowSave)
             {
                 line.Append(" [Save to QSPI]");
@@ -489,12 +654,16 @@ class SettingsPage : public daisy::UiPage
     static constexpr int kRowScreensaver = 0;
     static constexpr int kRowGuardrails  = 1;
     static constexpr int kRowTapeMode    = 2;
-    static constexpr int kRowSave        = 3;
-    static constexpr int kRowBack        = 4;
-    static constexpr int kTotalRows      = 5;
+    static constexpr int kRowCalKnobs    = 3;
+    static constexpr int kRowSave        = 4;
+    static constexpr int kRowBack        = 5;
+    static constexpr int kTotalRows      = 6;
+    static constexpr int kVisibleRows    = 5;
 
     RuntimeUiState& state_;
+    CalKnobsPage&   cal_page_;
     int             cursor_;
+    int             scroll_;
 };
 
 class AppletListPage : public daisy::UiPage

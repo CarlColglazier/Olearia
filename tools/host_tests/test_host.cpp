@@ -219,6 +219,8 @@ void TestQspiSettingsStore()
     CHECK(!store.Init()); // blank flash -> defaults
     CHECK(store.Data().screensaver_timeout_ms == 30000u);
     CHECK(store.Data().guardrails_enabled == 1u);
+    CHECK(Near(store.Data().ctrl_min[0], 0.0f));
+    CHECK(Near(store.Data().ctrl_max[0], 1.0f));
 
     // First write -> sector A (seq=1)
     std::strncpy(store.Data().default_applet, "chaos.olr", sizeof(store.Data().default_applet) - 1);
@@ -228,6 +230,8 @@ void TestQspiSettingsStore()
     // Second write -> sector B (seq=2)
     std::strncpy(store.Data().default_applet, "tape_grain.olr", sizeof(store.Data().default_applet) - 1);
     store.Data().guardrails_enabled = 0u;
+    store.Data().ctrl_min[2]        = 0.015f;
+    store.Data().ctrl_max[2]        = 0.985f;
     CHECK(store.Save());
 
     // Reload -> must pick newest valid (sector B)
@@ -235,6 +239,8 @@ void TestQspiSettingsStore()
     CHECK(reload1.Init());
     CHECK(std::strcmp(reload1.Data().default_applet, "tape_grain.olr") == 0);
     CHECK(reload1.Data().guardrails_enabled == 0u);
+    CHECK(Near(reload1.Data().ctrl_min[2], 0.015f));
+    CHECK(Near(reload1.Data().ctrl_max[2], 0.985f));
 
     // Corrupt sector B -> must fail over cleanly to sector A
     qspi.mem[olearia::QspiSettingsStore::kSectorB + 20u] ^= 0xFFu;

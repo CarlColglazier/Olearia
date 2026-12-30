@@ -61,6 +61,8 @@ struct OleariaSettingsData
     uint8_t  _pad[2];
     float    voct_scale[4];  // calibrated volts-per-norm (default 5.0f)
     float    voct_offset[4]; // calibrated offset in volts (default 0.0f)
+    float    ctrl_min[4];    // calibrated knob/CV CCW endpoint (default 0.0f)
+    float    ctrl_max[4];    // calibrated knob/CV CW endpoint (default 1.0f)
 
     void SetDefaults()
     {
@@ -73,6 +75,8 @@ struct OleariaSettingsData
         {
             voct_scale[i]  = 5.0f;
             voct_offset[i] = 0.0f;
+            ctrl_min[i]    = 0.0f;
+            ctrl_max[i]    = 1.0f;
         }
     }
 };
@@ -92,7 +96,7 @@ class QspiSettingsStore
 {
   public:
     static constexpr uint32_t kMagic        = 0x4F4C5354u; // 'OLST'
-    static constexpr uint16_t kSchemaVer    = 1u;
+    static constexpr uint16_t kSchemaVer    = 2u;
     static constexpr uint32_t kSectorA      = 0x0000u;
     static constexpr uint32_t kSectorB      = 0x1000u;
     static constexpr uint32_t kSectorBytes  = 4096u;
