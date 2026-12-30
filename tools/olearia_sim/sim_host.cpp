@@ -8,6 +8,7 @@
 
 #include "olearia_applet.hpp"
 #include "olearia_sdk.h"
+#include "host/CascadeSense.hpp"
 
 extern "C" const OleariaAppletHeader* olearia_get_applet_header(void);
 
@@ -45,6 +46,7 @@ float    g_in_env[OLEARIA_NUM_AUDIO_CH]         = {0.0f, 0.0f, 0.0f, 0.0f};
 uint16_t g_in_trig_holdoff[OLEARIA_NUM_AUDIO_CH] = {0u, 0u, 0u, 0u};
 bool     g_in_trig_armed[OLEARIA_NUM_AUDIO_CH]   = {true, true, true, true};
 double   g_clock_phase                           = 0.0;
+olearia::CascadeSense g_cascade_sense;
 
 // Classic 5x7 ASCII bitmap font (0x20..0x7E, 5 columns per glyph, bit 0 = top row)
 constexpr uint8_t kFont5x7[95][5] = {
@@ -706,11 +708,15 @@ bool RunProcessBlock(const OleariaAppletHeader* hdr,
         g_clock_phase            = next_phase - std::floor(next_phase);
     }
 
-    frame.midi_events = params.midi_events;
-    frame.midi_count  = params.midi_count;
-    frame.cv_out[0]   = 0.0f;
-    frame.cv_out[1]   = 0.0f;
-    frame.gate_out    = 0u;
+    if(block_idx == 0)
+        g_cascade_sense.Reset();
+
+    frame.midi_events     = params.midi_events;
+    frame.midi_count      = params.midi_count;
+    frame.cv_out[0]       = 0.0f;
+    frame.cv_out[1]       = 0.0f;
+    frame.gate_out        = 0u;
+    frame.in_patched_mask = g_cascade_sense.ProcessBlock(in_ptrs, block_size);
 
     hdr->process(&frame);
 

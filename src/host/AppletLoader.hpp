@@ -74,6 +74,16 @@ class AppletLoader
      */
     size_t LoadFileMainLoop(const char* path, void* dst, size_t max_bytes);
 
+    /**
+     * @brief Export frozen Living Tape chronologically to 0:/captures/take_NNN.wav
+     *        using IDMA-safe AXI SRAM 4 KB chunks (main loop only).
+     */
+    bool BounceLivingTapeToSd(const OleariaLivingTapeInfo& tape,
+                              uint32_t                     sample_rate_hz,
+                              char*                        out_filename,
+                              size_t                       out_filename_len,
+                              void (*pet_watchdog)() = nullptr);
+
   private:
     const OleariaAppletHeader* LoadValidatedImage(const uint8_t*        src_buf,
                                                   size_t                file_size,

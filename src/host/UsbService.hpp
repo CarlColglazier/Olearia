@@ -11,20 +11,25 @@ namespace olearia
 /**
  * @brief Hardware-agnostic USB-CDC command dispatcher wrapping UsbProtocol.
  *
- * Keeps all framing, CRC-32 checks, status serialization, crash reporting,
- * and chunked hot-upload state machine testable on desktop with zero HAL.
+ * Keeps framing, CRC-32 checks, status/crash reporting, live 128x64 OLED
+ * framebuffer capture, synthetic MIDI bench injection, and chunked hot-upload
+ * testable on desktop with zero HAL.
  */
 class UsbService
 {
   public:
-    using TxFn = void (*)(const uint8_t* data, size_t len, void* user);
+    using TxFn         = void (*)(const uint8_t* data, size_t len, void* user);
+    using MidiInjectFn = void (*)(uint8_t status, uint8_t d1, uint8_t d2, void* user);
+
+    static constexpr size_t kOledFbBytes   = 1024u;
+    static constexpr size_t kOledHalfBytes = 512u;
 
     struct StatusSnapshot
     {
         uint8_t cpu_pct;
         uint8_t active_index;
-        uint8_t flags; // bit0=sd_mounted, bit1=safe_mode, bit2=tape_frozen
-        uint8_t reserved;
+        uint8_t flags;           // bit0=sd_mounted, bit1=safe_mode, bit2=tape_frozen
+        uint8_t in_patched_mask; // bit0..3=IN 1..4 detected physical cable / independent signal
     };
 
     struct CrashSnapshot
@@ -43,6 +48,9 @@ class UsbService
     : rx_(upload_buf, upload_cap),
       tx_fn_(tx_fn),
       tx_user_(tx_user),
+      oled_fb_(nullptr),
+      midi_fn_(nullptr),
+      midi_user_(nullptr),
       run_hot_requested_(false),
       status_{0u, 0u, 0u, 0u},
       crash_{}
@@ -51,6 +59,12 @@ class UsbService
 
     void SetStatus(const StatusSnapshot& s) { status_ = s; }
     void SetCrash(const CrashSnapshot& c) { crash_ = c; }
+    void SetOledFramebuffer(const uint8_t* fb_1024) { oled_fb_ = fb_1024; }
+    void SetMidiHandler(MidiInjectFn fn, void* user = nullptr)
+    {
+        midi_fn_   = fn;
+        midi_user_ = user;
+    }
 
     /** Consume the pending RUN_HOT request flag in main(). */
     bool TakeRunHotRequest(size_t* out_size = nullptr)
@@ -113,7 +127,7 @@ class UsbService
                 uint8_t p[4] = {status_.cpu_pct,
                                 status_.active_index,
                                 status_.flags,
-                                status_.reserved};
+                                status_.in_patched_mask};
                 SendOk(f.seq, p, sizeof(p));
                 break;
             }
@@ -130,6 +144,43 @@ class UsbService
                 WriteU32(p + 24u, crash_.crash_count);
                 std::memcpy(p + 28u, crash_.applet_name, 32u);
                 SendOk(f.seq, p, sizeof(p));
+                break;
+            }
+            case UsbProto::CMD_GET_OLED:
+            {
+                if(!oled_fb_)
+                {
+                    SendErr(f.seq, UsbProto::ERR_BAD_STATE);
+                    break;
+                }
+                if(f.len != 1u || f.payload[0] > 1u)
+                {
+                    SendErr(f.seq, UsbProto::ERR_BAD_LEN);
+                    break;
+                }
+                const size_t off = static_cast<size_t>(f.payload[0]) * kOledHalfBytes;
+                SendOk(f.seq, oled_fb_ + off, static_cast<uint16_t>(kOledHalfBytes));
+                break;
+            }
+            case UsbProto::CMD_INJECT_MIDI:
+            {
+                if(!midi_fn_)
+                {
+                    SendErr(f.seq, UsbProto::ERR_BAD_STATE);
+                    break;
+                }
+                if(f.len < 3u || (f.len % 3u) != 0u)
+                {
+                    SendErr(f.seq, UsbProto::ERR_BAD_LEN);
+                    break;
+                }
+                uint8_t count = 0u;
+                for(uint16_t off = 0u; off < f.len; off += 3u)
+                {
+                    midi_fn_(f.payload[off], f.payload[off + 1u], f.payload[off + 2u], midi_user_);
+                    count++;
+                }
+                SendOk(f.seq, &count, 1u);
                 break;
             }
             case UsbProto::CMD_UPLOAD_BEGIN:
@@ -172,6 +223,9 @@ class UsbService
     UsbProto::HotUploadReceiver rx_;
     TxFn                        tx_fn_;
     void*                       tx_user_;
+    const uint8_t*              oled_fb_;
+    MidiInjectFn                midi_fn_;
+    void*                       midi_user_;
     bool                        run_hot_requested_;
     StatusSnapshot              status_;
     CrashSnapshot               crash_;

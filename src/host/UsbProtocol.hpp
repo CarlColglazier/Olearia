@@ -38,6 +38,8 @@ namespace UsbProto
         CMD_PING         = 0x01u,
         CMD_STATUS       = 0x02u,
         CMD_GET_CRASH    = 0x03u,
+        CMD_GET_OLED     = 0x04u,
+        CMD_INJECT_MIDI  = 0x05u,
         CMD_UPLOAD_BEGIN = 0x10u,
         CMD_UPLOAD_CHUNK = 0x11u,
         CMD_UPLOAD_END   = 0x12u,

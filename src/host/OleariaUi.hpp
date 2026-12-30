@@ -31,10 +31,13 @@ struct RuntimeUiState
     volatile float             ctrl_mapped[4]  = {0.0f, 0.0f, 0.0f, 0.0f};
     volatile float             in_env[4]       = {0.0f, 0.0f, 0.0f, 0.0f};
     volatile bool              gate_in[2]      = {false, false};
+    volatile float             cv_out[2]       = {0.0f, 0.0f};
     volatile bool              gate_out        = false;
+    volatile uint8_t           in_patched_mask = 0u;
     volatile float             cpu_load        = 0.0f;
 
     bool                       show_jack_map   = false;
+    uint8_t                    jack_map_page   = 0u;
 
     // Live Host Settings (mirrored into QspiSettingsStore on [Save Settings])
     volatile uint32_t          screensaver_ms     = 30000u;
@@ -50,6 +53,7 @@ struct RuntimeUiState
     volatile int  requested_recall_scene   = -1;
     volatile bool requested_toggle_gate_adv = false;
     volatile bool requested_apply_settings = false;
+    volatile bool requested_bounce_tape    = false;
 
     // Toast notification banner
     char     toast_msg[32]   = {0};
@@ -64,6 +68,35 @@ struct RuntimeUiState
         toast_expire_ms                  = daisy::System::GetNow() + duration_ms;
     }
 };
+
+inline void CopyTrunc(char* dst, size_t max_chars, const char* src)
+{
+    size_t i = 0;
+    if(src)
+    {
+        while(i < max_chars && src[i] != '\0')
+        {
+            dst[i] = src[i];
+            i++;
+        }
+    }
+    dst[i] = '\0';
+}
+
+inline void FormatCvVolts(char* dst, float norm01)
+{
+    float v = norm01;
+    if(v < 0.0f)
+        v = 0.0f;
+    if(v > 1.0f)
+        v = 1.0f;
+    const int v10 = static_cast<int>(v * 50.0f + 0.5f);
+    dst[0]        = static_cast<char>('0' + (v10 / 10));
+    dst[1]        = '.';
+    dst[2]        = static_cast<char>('0' + (v10 % 10));
+    dst[3]        = 'V';
+    dst[4]        = '\0';
+}
 
 inline void FormatParamValue(char* dst, size_t dst_len, const OleariaParamDesc& p, float val)
 {
@@ -659,12 +692,19 @@ class BrowserPage : public daisy::UiPage
         else if(cursor_ == kRowJackMap)
         {
             state_.show_jack_map = !state_.show_jack_map;
+            if(state_.show_jack_map)
+                state_.jack_map_page = 0u;
             Close();
         }
         else if(cursor_ == kRowScenes)
         {
             if(GetParentUI())
                 GetParentUI()->OpenPage(scene_page_);
+        }
+        else if(cursor_ == kRowBounceTape)
+        {
+            state_.requested_bounce_tape = true;
+            Close();
         }
         else if(cursor_ == kRowSettings)
         {
@@ -731,6 +771,10 @@ class BrowserPage : public daisy::UiPage
             {
                 line.Append(" [Scenes & Mod]");
             }
+            else if(idx == kRowBounceTape)
+            {
+                line.Append(" [Bounce Tape->SD]");
+            }
             else if(idx == kRowSettings)
             {
                 line.Append(" [Settings]");
@@ -753,10 +797,11 @@ class BrowserPage : public daisy::UiPage
     static constexpr int kRowApplets     = 0;
     static constexpr int kRowJackMap     = 1;
     static constexpr int kRowScenes      = 2;
-    static constexpr int kRowSettings    = 3;
-    static constexpr int kRowSaveDefault = 4;
-    static constexpr int kRowBack        = 5;
-    static constexpr int kTotalRows      = 6;
+    static constexpr int kRowBounceTape  = 3;
+    static constexpr int kRowSettings    = 4;
+    static constexpr int kRowSaveDefault = 5;
+    static constexpr int kRowBack        = 6;
+    static constexpr int kTotalRows      = 7;
 
     RuntimeUiState&   state_;
     SceneSidecarPage& scene_page_;
@@ -775,7 +820,15 @@ class HudPage : public daisy::UiPage
 
     bool OnMenuEncoderTurned(int16_t turns, uint16_t) override
     {
-        if(!state_.show_jack_map && state_.active_header && state_.active_header->on_encoder)
+        if(state_.show_jack_map)
+        {
+            int p = (static_cast<int>(state_.jack_map_page) + static_cast<int>(turns)) % 3;
+            if(p < 0)
+                p += 3;
+            state_.jack_map_page = static_cast<uint8_t>(p);
+            return true;
+        }
+        if(state_.active_header && state_.active_header->on_encoder)
         {
             CrashGuard::AppletCallScope scope;
             state_.active_header->on_encoder(turns, false);
@@ -801,7 +854,13 @@ class HudPage : public daisy::UiPage
             return true;
         }
 
-        if(!state_.show_jack_map && state_.active_header && state_.active_header->on_encoder)
+        if(state_.show_jack_map)
+        {
+            state_.show_jack_map = false;
+            return true;
+        }
+
+        if(state_.active_header && state_.active_header->on_encoder)
         {
             CrashGuard::AppletCallScope scope;
             state_.active_header->on_encoder(0, true);
@@ -918,14 +977,26 @@ class HudPage : public daisy::UiPage
         display.WriteString(cpu_str.Cstr(), Font_6x8, false);
     }
 
-    void DrawJackMap(OledDisplayType& display, const OleariaAppletHeader* hdr)
+    void DrawJackTopBar(OledDisplayType&           display,
+                        const OleariaAppletHeader* hdr,
+                        const char*                section,
+                        const char*                page_tag)
     {
         display.DrawRect(0, 0, 127, 10, true, true);
         display.SetCursor(2, 2);
-        display.WriteString("JACKS:", Font_6x8, false);
-        display.SetCursor(40, 2);
-        display.WriteString(hdr->meta.name, Font_6x8, false);
+        display.WriteString(section, Font_6x8, false);
 
+        char app_name[12];
+        CopyTrunc(app_name, 10, hdr ? hdr->meta.name : "Olearia");
+        display.SetCursor(40, 2);
+        display.WriteString(app_name, Font_6x8, false);
+
+        display.SetCursor(108, 2);
+        display.WriteString(page_tag, Font_6x8, false);
+    }
+
+    void DrawJackMap(OledDisplayType& display, const OleariaAppletHeader* hdr)
+    {
         const uint32_t mask = hdr->meta.jack_mask;
         const auto     lbl  = [&](uint32_t idx, const char* fallback) -> const char* {
             return (mask & OLEARIA_JACK_BIT(idx)) && hdr->meta.jack_labels[idx][0] != '\0'
@@ -933,44 +1004,194 @@ class HudPage : public daisy::UiPage
                        : fallback;
         };
 
-        // Row 1: IN 1-2 & OUT 1-2
+        const uint8_t page = state_.jack_map_page % 3u;
+
+        // Page 1/3: Audio IN 1-4 & OUT 1-4 with live cascade jack-sense
+        if(page == 0u)
+        {
+            DrawJackTopBar(display, hdr, "AUDIO", "1/3");
+
+            const uint8_t pmask  = state_.in_patched_mask;
+            const auto    in_tag = [&](int ch) -> const char* {
+                if(ch == 0)
+                    return (pmask & 0x01u) ? "*" : " ";
+                if(pmask & static_cast<uint8_t>(1u << ch))
+                    return "P"; // independent cable detected
+                return (state_.in_env[ch] > 0.03f) ? "=" : " "; // '=' = cascade normal
+            };
+
+            display.DrawLine(63, 12, 63, 51, true);
+            for(int ch = 0; ch < OLEARIA_NUM_AUDIO_CH; ch++)
+            {
+                const int y = 13 + ch * 10;
+                char      num_prefix[3];
+                num_prefix[0] = static_cast<char>('1' + ch);
+                num_prefix[1] = ':';
+                num_prefix[2] = '\0';
+
+                char in_lbl[8];
+                char out_lbl[8];
+                CopyTrunc(in_lbl, 7, lbl(OLEARIA_JACK_IN1 + static_cast<uint32_t>(ch), "-"));
+                CopyTrunc(out_lbl, 7, lbl(OLEARIA_JACK_OUT1 + static_cast<uint32_t>(ch), "-"));
+
+                display.SetCursor(1, y);
+                display.WriteString(in_tag(ch), Font_6x8, true);
+                display.SetCursor(7, y);
+                display.WriteString(num_prefix, Font_6x8, true);
+                display.SetCursor(19, y);
+                display.WriteString(in_lbl, Font_6x8, true);
+
+                display.SetCursor(66, y);
+                display.WriteString(num_prefix, Font_6x8, true);
+                display.SetCursor(78, y);
+                display.WriteString(out_lbl, Font_6x8, true);
+            }
+
+            display.DrawLine(0, 53, 127, 53, true);
+            display.SetCursor(2, 55);
+            display.WriteString("IN: *Act P:Cab =:Nrm", Font_6x8, true);
+            return;
+        }
+
+        // Page 2/3: CTRL 1-4 CV inputs (auto-derived from jack_labels or params[0..3])
+        if(page == 1u)
+        {
+            DrawJackTopBar(display, hdr, "CV IN", "2/3");
+
+            bool any_voct = false;
+            bool any_lfo  = false;
+            for(int i = 0; i < OLEARIA_NUM_CTRLS; i++)
+            {
+                const int               y = 13 + i * 10;
+                const OleariaParamDesc& p = hdr->meta.params[i];
+                const uint32_t          j = OLEARIA_JACK_CTRL1 + static_cast<uint32_t>(i);
+                const char* raw_lbl = ((mask & OLEARIA_JACK_BIT(j)) && hdr->meta.jack_labels[j][0])
+                                          ? hdr->meta.jack_labels[j]
+                                          : (p.name[0] ? p.name : "-");
+
+                const bool has_lfo
+                    = state_.sidecars
+                      && fabsf(state_.sidecars->GetCtrlModDepth(static_cast<size_t>(i))) > 0.005f;
+                char mode_ch = ':';
+                if(p.mode == OLEARIA_CTRL_1VOCT)
+                {
+                    mode_ch  = 'V';
+                    any_voct = true;
+                }
+                else if(has_lfo)
+                {
+                    mode_ch = '~';
+                    any_lfo = true;
+                }
+                else if(p.mode == OLEARIA_CTRL_RAW_CV)
+                {
+                    mode_ch = 'R';
+                }
+
+                char tag[4];
+                tag[0] = 'C';
+                tag[1] = static_cast<char>('1' + i);
+                tag[2] = mode_ch;
+                tag[3] = '\0';
+
+                char c_lbl[7];
+                CopyTrunc(c_lbl, 6, raw_lbl);
+
+                display.SetCursor(2, y);
+                display.WriteString(tag, Font_6x8, true);
+                display.SetCursor(20, y);
+                display.WriteString(c_lbl, Font_6x8, true);
+
+                // Live knob + CV sum meter (x=58..91) + formatted unit readout (x=95..125)
+                display.DrawRect(58, y + 1, 91, y + 7, true, false);
+                float v = state_.ctrl_values[i];
+                if(v < 0.0f)
+                    v = 0.0f;
+                if(v > 1.0f)
+                    v = 1.0f;
+                const int fill_w = static_cast<int>(v * 31.0f);
+                if(fill_w > 0)
+                    display.DrawRect(59, y + 2, 59 + fill_w, y + 6, true, true);
+
+                char val_buf[10];
+                char val_short[6];
+                FormatParamValue(val_buf, sizeof(val_buf), p, state_.ctrl_mapped[i]);
+                CopyTrunc(val_short, 5, val_buf);
+                display.SetCursor(95, y);
+                display.WriteString(val_short, Font_6x8, true);
+            }
+
+            display.DrawLine(0, 53, 127, 53, true);
+            display.SetCursor(2, 55);
+            if(any_voct)
+                display.WriteString("V:1V/Oct(pot CCW)+CV", Font_6x8, true);
+            else if(any_lfo)
+                display.WriteString("~:HostLFO  CV+Knob", Font_6x8, true);
+            else
+                display.WriteString("CV sums w/ Knob 0-5V", Font_6x8, true);
+            return;
+        }
+
+        // Page 3/3: GATE IN 1-2, CV OUT 1-2, GATE OUT (including Host Sidecar ownership)
+        DrawJackTopBar(display, hdr, "GT/CV", "3/3");
+
+        const bool g2_scene = state_.scene_deck && state_.scene_deck->IsGateAdvanceEnabled();
+        const bool owns_cv1 = ((hdr->meta.applet_flags & OLEARIA_FLAG_OWNS_CV_OUT_1) != 0u)
+                              || ((mask & OLEARIA_JACK_BIT(OLEARIA_JACK_CV_OUT1)) != 0u);
+        const bool owns_cv2 = ((hdr->meta.applet_flags & OLEARIA_FLAG_OWNS_CV_OUT_2) != 0u)
+                              || ((mask & OLEARIA_JACK_BIT(OLEARIA_JACK_CV_OUT2)) != 0u);
+        const bool owns_go  = ((hdr->meta.applet_flags & OLEARIA_FLAG_OWNS_GATE_OUT) != 0u)
+                             || ((mask & OLEARIA_JACK_BIT(OLEARIA_JACK_GATE_OUT)) != 0u);
+
+        char name_buf[9];
+        char volt_buf[5];
+
+        // G1 IN
+        CopyTrunc(name_buf, 8, lbl(OLEARIA_JACK_GATE_IN1, "-"));
         display.SetCursor(2, 13);
-        display.WriteString(state_.in_env[0] > 0.05f ? "*" : " ", Font_6x8, true);
-        display.SetCursor(8, 13);
-        display.WriteString(lbl(OLEARIA_JACK_IN1, "I1:-"), Font_6x8, true);
-        display.SetCursor(66, 13);
-        display.WriteString(lbl(OLEARIA_JACK_OUT1, "O1:-"), Font_6x8, true);
+        display.WriteString("G1 In :", Font_6x8, true);
+        display.SetCursor(46, 13);
+        display.WriteString(name_buf, Font_6x8, true);
+        display.SetCursor(102, 13);
+        display.WriteString(state_.gate_in[0] ? "[HI]" : " -- ", Font_6x8, true);
 
+        // G2 IN
+        CopyTrunc(name_buf, 8, g2_scene ? "SceneAdv" : lbl(OLEARIA_JACK_GATE_IN2, "-"));
         display.SetCursor(2, 23);
-        display.WriteString(state_.in_env[1] > 0.05f ? "*" : " ", Font_6x8, true);
-        display.SetCursor(8, 23);
-        display.WriteString(lbl(OLEARIA_JACK_IN2, "I2:-"), Font_6x8, true);
-        display.SetCursor(66, 23);
-        display.WriteString(lbl(OLEARIA_JACK_OUT2, "O2:-"), Font_6x8, true);
+        display.WriteString("G2 In :", Font_6x8, true);
+        display.SetCursor(46, 23);
+        display.WriteString(name_buf, Font_6x8, true);
+        display.SetCursor(102, 23);
+        display.WriteString(state_.gate_in[1] ? "[HI]" : " -- ", Font_6x8, true);
 
-        // Row 3: IN 3-4 & OUT 3-4
+        // CV OUT 1
+        CopyTrunc(name_buf, 8, owns_cv1 ? lbl(OLEARIA_JACK_CV_OUT1, "Applet") : "HostLFO");
+        FormatCvVolts(volt_buf, state_.cv_out[0]);
         display.SetCursor(2, 33);
-        display.WriteString(state_.in_env[2] > 0.05f ? "*" : " ", Font_6x8, true);
-        display.SetCursor(8, 33);
-        display.WriteString(lbl(OLEARIA_JACK_IN3, "I3:-"), Font_6x8, true);
-        display.SetCursor(66, 33);
-        display.WriteString(lbl(OLEARIA_JACK_OUT3, "O3:-"), Font_6x8, true);
+        display.WriteString("CV1Out:", Font_6x8, true);
+        display.SetCursor(46, 33);
+        display.WriteString(name_buf, Font_6x8, true);
+        display.SetCursor(102, 33);
+        display.WriteString(volt_buf, Font_6x8, true);
 
+        // CV OUT 2
+        CopyTrunc(name_buf, 8, owns_cv2 ? lbl(OLEARIA_JACK_CV_OUT2, "Applet") : "HostS&H");
+        FormatCvVolts(volt_buf, state_.cv_out[1]);
         display.SetCursor(2, 43);
-        display.WriteString(state_.in_env[3] > 0.05f ? "*" : " ", Font_6x8, true);
-        display.SetCursor(8, 43);
-        display.WriteString(lbl(OLEARIA_JACK_IN4, "I4:-"), Font_6x8, true);
-        display.SetCursor(66, 43);
-        display.WriteString(lbl(OLEARIA_JACK_OUT4, "O4:-"), Font_6x8, true);
+        display.WriteString("CV2Out:", Font_6x8, true);
+        display.SetCursor(46, 43);
+        display.WriteString(name_buf, Font_6x8, true);
+        display.SetCursor(102, 43);
+        display.WriteString(volt_buf, Font_6x8, true);
 
-        // Row 5: Gates & CV Out summary
-        display.DrawLine(0, 53, 127, 53, true);
-        display.SetCursor(2, 55);
-        display.WriteString(lbl(OLEARIA_JACK_GATE_IN1, "G1"), Font_6x8, true);
-        display.SetCursor(46, 55);
-        display.WriteString(lbl(OLEARIA_JACK_CV_OUT1, "CV1"), Font_6x8, true);
-        display.SetCursor(90, 55);
-        display.WriteString(lbl(OLEARIA_JACK_GATE_OUT, "GO"), Font_6x8, true);
+        // GATE OUT
+        CopyTrunc(name_buf, 8, owns_go ? lbl(OLEARIA_JACK_GATE_OUT, "Applet") : "HostClk");
+        display.SetCursor(2, 53);
+        display.WriteString("Gt Out:", Font_6x8, true);
+        display.SetCursor(46, 53);
+        display.WriteString(name_buf, Font_6x8, true);
+        display.SetCursor(102, 53);
+        display.WriteString(state_.gate_out ? "[HI]" : " -- ", Font_6x8, true);
     }
 
     void DrawToastIfActive(OledDisplayType& display)

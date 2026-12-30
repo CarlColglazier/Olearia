@@ -127,8 +127,8 @@ typedef struct {
 - `in_env[4]`: Host linear peak follower (`~1 ms` attack / `~50 ms` release, clamped `0..1`).
 - `in_trig[4]`: Rising transient trigger (`> 0.20f` armed, `< 0.08f` re-arm, `10 ms` holdoff; reflects `IN 1→2→3→4` cascade when unpatched).
 - `OleariaClock`: `{ float bpm; float phase; uint8_t running; uint8_t tick_quarter; uint8_t tick_16th; uint8_t reset_trig; }` (block-level accuracy).
-- `OleariaMidiEvent`: `{ uint8_t status; uint8_t data1; uint8_t data2; uint8_t _pad; }` (3-byte unpacked short messages, SysEx excluded, valid only during `process()`).
-- Outputs: `float cv_out[2]` (`0..1` → `0..5V` via atomic `DAC1->DHR12RD`), `uint8_t gate_out`.
+- `OleariaMidiEvent`: `{ uint8_t status; uint8_t data1; uint8_t data2; uint8_t _pad; }` (3-byte unpacked short messages from TRS UART MIDI or USB-CDC test injection, SysEx excluded, valid only during `process()`).
+- Outputs & Jack-Sense: `float cv_out[2]` (`0..1` → `0..5V` via atomic `DAC1->DHR12RD`), `uint8_t gate_out`, and Host-populated `uint8_t in_patched_mask` (bit `k` = 1 when `IN k+1` carries a signal independent of `IN k` rather than the PCB 0-lag cascade normal).
 
 ### 4.3 Host Services (`OleariaHostApi`)
 - **Allocator:** `void* (*sdram_alloc)(size_t bytes, size_t align);` (32 MiB scratch arena, 32-byte minimum alignment, reset per `init()`).
@@ -179,7 +179,10 @@ Every `.olr` binary starts at byte 0 with `OleariaAppletHeader` (**388 bytes** o
 - **Host Menu Sub-Pages (`src/host/OleariaUi.hpp`):**
   - `SceneSidecarPage` (`[Scenes & Mod]`): Capture/recall Scenes 1–4, toggle `GATE IN 2` Scene Advance, and edit `BPM` and `LFO>C1..C4` bipolar attenuverter depths inline.
   - `SettingsPage` (`[Settings]`): Configure screensaver timeout (`OFF / 15s / 30s / 60s / 5m`), output guardrails toggle, Living Tape channel mode (`DRY+WET` / `QUAD IN`), and `[Save to QSPI]`.
-- **Jack Map X-Ray:** Displays `IN 1–4` / `OUT 1–4` labels from `meta.jack_labels` alongside live `in_env` activity dots (`*`) and `G1`/`CV1`/`GO` assignments.
+- **Jack Map X-Ray (3-Page Encoder-Scrollable View across all 17 Jacks):**
+  - **Page `1/3` (`AUDIO`):** `IN 1–4` and `OUT 1–4` labels alongside live cascade jack-sense tags (`*` = `IN 1` active, `P` = independent patched cable, `=` = hardware cascade normal).
+  - **Page `2/3` (`CV IN`):** `CTRL 1–4` CV inputs (auto-derived from `OLEARIA_JACK_CTRL1..4` or `params[0..3].name`), conditioning badges (`V` = `1V/Oct`, `R` = `Raw CV`, `~` = active Host LFO attenuverter), live knob+CV sum bars, and formatted parameter readouts.
+  - **Page `3/3` (`GT/CV`):** `GATE IN 1–2` (showing `"SceneAdv"` when Host `G2 Adv` is active), `CV OUT 1–2` (with live `0.0V–5.0V` voltmeter readouts and `"HostLFO"` / `"HostS&H"` fallbacks when unclaimed), and `GATE OUT` (`"HostClk"` fallback when unclaimed). Turning the encoder cycles pages `1/3 ↔ 2/3 ↔ 3/3`; short-click returns directly to the HUD.
 
 ### 6.2 Soft-Takeover (Pickup) & Toasts
 - Pickup mode and parameter toasts apply **only** to `OLEARIA_CTRL_SMOOTH` channels when a Rig/Scene loads (disabled on `RAW_CV` and `1VOCT` channels so external CV never triggers false pickup unlocks or toast spam).
@@ -212,36 +215,34 @@ Every `.olr` binary starts at byte 0 with `OleariaAppletHeader` (**388 bytes** o
 
 ## 7. Desktop Simulator (`tools/olearia_sim`) Parity
 
-- **Auto-Discovering 6-Scenario Testbench:** Automatically discovers all `applets/*` (currently 8: `chaos`, `compat_trem`, `noise`, `reverb`, `scope`, `tape_delay`, `tape_grain`, `turing_euclid`) and exercises 6 verification scenarios per applet (validating `OLEARIA_DEFINE_APPLET` metadata, `ctrl` / `ctrl_val` mapping, `IN 1→2→3→4` cascade normaling, variable block sizes `1..48`, gate/encoder interaction, and `NaN`/denormal/`±5.0` stress resilience).
+- **Auto-Discovering 6-Scenario Testbench:** Automatically discovers all `applets/*` (`chaos`, `noise`, `reverb`, `scope`, `tape_delay`, `tape_grain`, `turing_euclid`) and exercises 6 verification scenarios per applet (validating `OLEARIA_DEFINE_APPLET` metadata, `ctrl` / `ctrl_val` mapping, `IN 1→2→3→4` cascade normaling, variable block sizes `1..48`, gate/encoder interaction, and `NaN`/denormal/`±5.0` stress resilience).
 - **Real Bitmap Font `.pgm` OLED Renders:** Renders `oled_text()` using real bitmap font glyphs into `128×64` `.pgm` image snapshots for visual inspection alongside pixel-count assertions.
 - **Optional `.wav` Audio Output & Health Audit (`make sim-wav`):** Supports exporting processed test audio to `.wav` files; `tools/sim_wav_audit.py` renders all `build/sim/sim_*` targets in CI and fails on silence, high DC (`> 0.08`), or clipping.
-- **Host Unit Tests (`make test-host`):** Runs desktop unit tests (`tools/host_tests/`) covering `SceneDeck`, `HostSidecars`, `QspiSettingsStore` A/B failover, `PatchCompat`, `UsbProtocol`, and `UsbService`.
+- **Host Unit Tests (`make test-host`):** Runs desktop unit tests (`tools/host_tests/`) covering `SceneDeck`, `HostSidecars`, `QspiSettingsStore` A/B failover, `CascadeSense`, `WavBounce`, `UsbProtocol`, and `UsbService`.
 - **Hardware Memory & Timing Parity:** Models the `32 MiB` scratch arena + persistent `24 MiB` Living Tape across reloads, `0.333 ms` fractional time accumulation per 16-sample block @ 48 kHz, and `verify_olr` wire-header (`388 B`) + Thumb-bit + CRC-32 checks.
 
 ---
 
 ## 8. Porting & Ecosystem Tooling
 
-- **`DaisyPatch` Compatibility Shim (`sdk/olearia_patch_compat.hpp`):** Optional header-only wrapper mapping common `libDaisy` idioms (`patch.GetKnobValue`, `patch.gate_input`, `patch.display`, `AudioCallback`) onto `OleariaAudioFrame` / `OleariaHostApi` so existing community Daisy Patch projects can be wrapped as `.olr` applets without rewriting DSP code or suffering upstream `libDaisy`/`DaisySP` API-drift bitrot (demonstrated by `applets/compat_trem/`).
 - **Per-Applet `USE_DAISYSP_LGPL := 1`:** Supported in `sdk/applet.mk` to opt individual `.olr` applets into `libdaisysp-lgpl.a` (`MoogLadder`, `ReverbSc`, etc.) while keeping the Host OS and `sdk/` strictly ISC/MIT.
-- **DSP Scope Boundary:** Keep specialized engines (STFT/FFT, neural inference, granular) inside individual `.olr` applets rather than `OleariaHostApi`.
-- **Distribution:** Ship an `.olr` applet template repository (with CI building `.olr` + `olearia_sim`) and include a ready-to-copy `/applets/*.olr` starter pack alongside `olearia.bin` in releases.
+- **DSP Scope Boundary:** Keep specialized engines (STFT/FFT, modal banks, granular) inside individual `.olr` applets rather than `OleariaHostApi`.
+- **Distribution:** Ship a ready-to-copy `/applets/*.olr` pack alongside `olearia.bin` in releases.
 
 ---
 
-## 9. USB-CDC Protocol, `UsbService` & WebSerial Hot-Upload
+## 9. USB-CDC Protocol & Bench Instrumentation (`UsbService`)
 
-To enable driverless `.olr` hot-uploading and live fault/status inspection over USB without entering WebDFU, Olearia defines a zero-heap, little-endian framed binary protocol (`src/host/UsbProtocol.hpp`, `src/host/UsbService.hpp`):
+To enable `< 1 s` `.olr` hot-uploading, live `128×64` OLED screenshot capture, synthetic MIDI bench testing, and fault/status inspection over USB without entering DFU, Olearia defines a zero-heap, little-endian framed binary protocol (`src/host/UsbProtocol.hpp`, `src/host/UsbService.hpp`):
 
 - **Wire Frame:** `['O', 'U', cmd(u8), seq(u8), len(u16), payload[0..512], crc32(u32)]`, where `crc32` is IEEE CRC-32 (reusing `Crc32.hpp`) over `[cmd..payload]`.
 - **Commands (`UsbProto::Cmd`):**
   - `CMD_PING (0x01)` → protocol version
-  - `CMD_STATUS (0x02)` → `cpu_pct`, `active_index`, flags (`sd_mounted`, `safe_mode`, `tape_frozen`)
+  - `CMD_STATUS (0x02)` → `cpu_pct`, `active_index`, flags (`sd_mounted`, `safe_mode`, `tape_frozen`), `in_patched_mask`
   - `CMD_GET_CRASH (0x03)` → `CrashRecord` snapshot (`CFSR`, `HFSR`, `MMFAR`, `BFAR`, `PC`, `LR`, `crash_count`, `applet_name[32]`)
+  - `CMD_GET_OLED (0x04)` → returns 512-byte half (`0` = top `y=0..31`, `1` = bottom `y=32..63`) of the live `128×64` 1-bit `MirroredOledCanvas` framebuffer
+  - `CMD_INJECT_MIDI (0x05)` → injects 1..N 3-byte MIDI messages directly into the Host MIDI SPSC queue & `HostSidecars` clock sync
   - `CMD_UPLOAD_BEGIN (0x10)` / `CMD_UPLOAD_CHUNK (0x11)` / `CMD_UPLOAD_END (0x12)` → chunked transfer with full-image CRC-32 check into the top `512 KB` of the SDRAM Hot Bank
   - `CMD_RUN_HOT (0x13)` → flags `main()` to load and run the staged `.olr`
   - Responses: `RESP_OK (0x80)` / `RESP_ERR (0x81)` (`BAD_CMD`, `BAD_STATE`, `TOO_LARGE`, `BAD_CRC`, `BAD_LEN`)
-- **Desktop & Browser Clients:**
-  - `tools/olearia_usb.py` — Python client (`pyserial` for `--port`/`--upload`, plus stdlib-only `--loopback` self-test).
-  - `tools/webserial_uploader.html` — single-file zero-dependency WebSerial (`navigator.serial` + `DataView`) uploader for Chromium browsers.
-- **Hardware Status:** `UsbService` is wired into `src/Olearia.cpp` using the top `512 KB` of `g_sdram.hot_bank`; live `usb_handle` RX/TX callbacks are currently stubbed (`UsbTxStub`) pending physical Daisy Patch bring-up.
+- **Desktop CLI (`tools/olearia_usb.py`):** Supports `--ping`, `--status`, `--crash`, `--oled snap.pgm`, `--midi`, `--midi-clock BPM`, `--upload`, and stdlib-only `--loopback`.

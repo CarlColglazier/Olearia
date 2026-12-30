@@ -12,6 +12,7 @@
 #include "UIHardware.h"
 #include "host/AppletLoader.hpp"
 #include "host/BuiltinReverb.hpp"
+#include "host/CascadeSense.hpp"
 #include "host/CrashGuard.hpp"
 #include "host/HostSidecars.hpp"
 #include "host/LivingTape.hpp"
@@ -45,10 +46,11 @@ enum class AudioRunState : uint8_t
     FADING_OUT,
 };
 
-DaisyPatch   patch;
-UI           ui;
-UiEventQueue eventQueue;
-CpuLoadMeter cpuLoad;
+DaisyPatch         patch;
+MirroredOledCanvas oledCanvas(patch.display);
+UI                 ui;
+UiEventQueue       eventQueue;
+CpuLoadMeter       cpuLoad;
 
 // Complete 64 MiB SDRAM map starting at 0xC0000000:
 //   [0xC0000000..0xC17FFFFF] 24 MiB Living Tape (MPU RO during applet)
@@ -66,6 +68,7 @@ static_assert(sizeof(SdramPartition) == olearia::SdramMap::kTotalBytes,
 SdramPartition DSY_SDRAM_BSS g_sdram;
 
 olearia::LivingTape     livingTape;
+olearia::CascadeSense   cascadeSense;
 olearia::SceneDeck      sceneDeck;
 olearia::HostSidecars   hostSidecars;
 olearia::SdramArena     sdramArena(g_sdram.scratch_arena, sizeof(g_sdram.scratch_arena));
@@ -83,6 +86,131 @@ volatile size_t  g_usb_rx_head = 0u;
 volatile size_t  g_usb_rx_tail = 0u;
 uint8_t* const   g_usb_upload_buf
     = g_sdram.hot_bank + (olearia::SdramMap::kHotBankBytes - kUsbUploadStagingBytes);
+
+// Lock-free SPSC ring buffer for TRS UART MIDI -> AudioCallback (power-of-2 size)
+constexpr size_t kMidiRingSize    = 64u;
+constexpr size_t kMaxMidiPerBlock = 16u;
+OleariaMidiEvent g_midi_ring[kMidiRingSize];
+volatile size_t  g_midi_head = 0u;
+volatile size_t  g_midi_tail = 0u;
+uint32_t         g_last_midi_clk_ms = 0u;
+float            g_midi_clk_dt_ema  = 0.0f;
+
+bool PackMidiEvent(const MidiEvent& ev, OleariaMidiEvent& out)
+{
+    const uint8_t ch = static_cast<uint8_t>(ev.channel & 0x0F);
+    out._pad         = 0u;
+    switch(ev.type)
+    {
+        case NoteOff:
+            out.status = static_cast<uint8_t>(0x80u | ch);
+            out.data1  = ev.data[0];
+            out.data2  = ev.data[1];
+            return true;
+        case NoteOn:
+            out.status = static_cast<uint8_t>(0x90u | ch);
+            out.data1  = ev.data[0];
+            out.data2  = ev.data[1];
+            return true;
+        case PolyphonicKeyPressure:
+            out.status = static_cast<uint8_t>(0xA0u | ch);
+            out.data1  = ev.data[0];
+            out.data2  = ev.data[1];
+            return true;
+        case ControlChange:
+        case ChannelMode:
+            out.status = static_cast<uint8_t>(0xB0u | ch);
+            out.data1  = ev.data[0];
+            out.data2  = ev.data[1];
+            return true;
+        case ProgramChange:
+            out.status = static_cast<uint8_t>(0xC0u | ch);
+            out.data1  = ev.data[0];
+            out.data2  = 0u;
+            return true;
+        case ChannelPressure:
+            out.status = static_cast<uint8_t>(0xD0u | ch);
+            out.data1  = ev.data[0];
+            out.data2  = 0u;
+            return true;
+        case PitchBend:
+            out.status = static_cast<uint8_t>(0xE0u | ch);
+            out.data1  = ev.data[0];
+            out.data2  = ev.data[1];
+            return true;
+        case SystemRealTime:
+            out.status = static_cast<uint8_t>(0xF8u | (ev.srt_type & 0x07u));
+            out.data1  = 0u;
+            out.data2  = 0u;
+            return true;
+        default:
+            return false;
+    }
+}
+
+void EnqueueRawMidi(uint8_t status, uint8_t d1, uint8_t d2)
+{
+    if(status >= 0xF8u)
+    {
+        if(status == 0xFAu) // Start
+        {
+            hostSidecars.TriggerReset();
+            hostSidecars.SetRunning(true);
+            g_last_midi_clk_ms = 0u;
+        }
+        else if(status == 0xFBu) // Continue
+        {
+            hostSidecars.SetRunning(true);
+        }
+        else if(status == 0xFCu) // Stop
+        {
+            hostSidecars.SetRunning(false);
+            g_last_midi_clk_ms = 0u;
+        }
+        else if(status == 0xF8u) // TimingClock
+        {
+            const uint32_t now = System::GetNow();
+            if(g_last_midi_clk_ms != 0u)
+            {
+                const uint32_t dt = now - g_last_midi_clk_ms;
+                if(dt >= 8u && dt <= 130u)
+                {
+                    const float fdt = static_cast<float>(dt);
+                    g_midi_clk_dt_ema
+                        = (g_midi_clk_dt_ema <= 0.0f) ? fdt
+                                                      : (g_midi_clk_dt_ema * 0.85f + fdt * 0.15f);
+                    hostSidecars.SetBpm(60000.0f / (24.0f * g_midi_clk_dt_ema));
+                }
+            }
+            g_last_midi_clk_ms = now;
+        }
+    }
+
+    const size_t h    = g_midi_head;
+    const size_t next = (h + 1u) & (kMidiRingSize - 1u);
+    if(next == g_midi_tail)
+        return;
+    g_midi_ring[h] = {status, d1, d2, 0u};
+    __DMB();
+    g_midi_head = next;
+}
+
+void UsbMidiInjectCallback(uint8_t status, uint8_t d1, uint8_t d2, void*)
+{
+    EnqueueRawMidi(status, d1, d2);
+}
+
+void DrainMidiUart()
+{
+    patch.midi.Listen();
+    while(patch.midi.HasEvents())
+    {
+        const MidiEvent  ev = patch.midi.PopEvent();
+        OleariaMidiEvent packed{};
+        if(PackMidiEvent(ev, packed))
+            EnqueueRawMidi(packed.status, packed.data1, packed.data2);
+    }
+}
 
 void UsbRxCallback(uint8_t* buff, uint32_t* len)
 {
@@ -168,16 +296,16 @@ void* HostSdramAlloc(size_t bytes, size_t align)
 
 void HostOledClear(void)
 {
-    patch.display.Fill(false);
+    oledCanvas.Fill(false);
 }
 
 void HostOledPixel(int x, int y, bool on)
 {
     if(x < 0 || x >= OLEARIA_OLED_WIDTH || y < 0 || y >= OLEARIA_OLED_HEIGHT)
         return;
-    patch.display.DrawPixel(static_cast<uint_fast8_t>(x),
-                            static_cast<uint_fast8_t>(y),
-                            on);
+    oledCanvas.DrawPixel(static_cast<uint_fast8_t>(x),
+                         static_cast<uint_fast8_t>(y),
+                         on);
 }
 
 void HostOledLine(int x1, int y1, int x2, int y2, bool on)
@@ -196,7 +324,7 @@ void HostOledLine(int x1, int y1, int x2, int y2, bool on)
             return OLEARIA_OLED_HEIGHT - 1;
         return static_cast<uint_fast8_t>(v);
     };
-    patch.display.DrawLine(clamp_x(x1), clamp_y(y1), clamp_x(x2), clamp_y(y2), on);
+    oledCanvas.DrawLine(clamp_x(x1), clamp_y(y1), clamp_x(x2), clamp_y(y2), on);
 }
 
 void HostOledRect(int x, int y, int w, int h, bool on, bool fill)
@@ -215,12 +343,12 @@ void HostOledRect(int x, int y, int w, int h, bool on, bool fill)
         y2 = OLEARIA_OLED_HEIGHT - 1;
     if(x > x2 || y > y2)
         return;
-    patch.display.DrawRect(static_cast<uint_fast8_t>(x),
-                           static_cast<uint_fast8_t>(y),
-                           static_cast<uint_fast8_t>(x2),
-                           static_cast<uint_fast8_t>(y2),
-                           on,
-                           fill);
+    oledCanvas.DrawRect(static_cast<uint_fast8_t>(x),
+                        static_cast<uint_fast8_t>(y),
+                        static_cast<uint_fast8_t>(x2),
+                        static_cast<uint_fast8_t>(y2),
+                        on,
+                        fill);
 }
 
 void HostOledText(int x, int y, const char* str, int font_size, bool on)
@@ -232,8 +360,8 @@ void HostOledText(int x, int y, const char* str, int font_size, bool on)
         font = &Font_7x10;
     else if(font_size == OLEARIA_FONT_LARGE)
         font = &Font_11x18;
-    patch.display.SetCursor(static_cast<uint16_t>(x), static_cast<uint16_t>(y));
-    patch.display.WriteString(str, *font, on);
+    oledCanvas.SetCursor(static_cast<uint16_t>(x), static_cast<uint16_t>(y));
+    oledCanvas.WriteString(str, *font, on);
 }
 
 float HostGetCpuLoad(void)
@@ -359,7 +487,7 @@ void InitUi()
 
     UiCanvasDescriptor oledDisplayDescriptor;
     oledDisplayDescriptor.id_                = canvasOledDisplay;
-    oledDisplayDescriptor.handle_            = &patch.display;
+    oledDisplayDescriptor.handle_            = &oledCanvas;
     oledDisplayDescriptor.updateRateMs_      = kOledUpdateRateMs;
     oledDisplayDescriptor.screenSaverOn      = false;
     oledDisplayDescriptor.screenSaverTimeOut = 0; // managed by host loop
@@ -656,6 +784,9 @@ OLEARIA_ITCM_TEXT void AudioCallback(AudioHandle::InputBuffer  in,
         }
     }
 
+    const uint8_t patched_mask = cascadeSense.ProcessBlock(in, size);
+    uiState.in_patched_mask    = patched_mask;
+
     if(st == AudioRunState::PAUSED || !app || !app->process)
     {
         for(size_t ch = 0; ch < OLEARIA_NUM_AUDIO_CH; ch++)
@@ -665,7 +796,9 @@ OLEARIA_ITCM_TEXT void AudioCallback(AudioHandle::InputBuffer  in,
         }
         WriteDualDacFast(0.0f, 0.0f);
         patch.gate_output.Write(false);
-        uiState.gate_out = false;
+        uiState.cv_out[0] = 0.0f;
+        uiState.cv_out[1] = 0.0f;
+        uiState.gate_out  = false;
         cpuLoad.OnBlockEnd();
         return;
     }
@@ -697,15 +830,27 @@ OLEARIA_ITCM_TEXT void AudioCallback(AudioHandle::InputBuffer  in,
     frame.gate_in[1]         = (!mask_g1 && g1_state) ? 1u : 0u;
     frame.gate_trig[0]       = g0_trig ? 1u : 0u;
     frame.gate_trig[1]       = (!mask_g1 && g1_trig) ? 1u : 0u;
+    OleariaMidiEvent block_midi[kMaxMidiPerBlock];
+    uint32_t         midi_count = 0u;
+    size_t           mt         = g_midi_tail;
+    const size_t     mh         = g_midi_head;
+    __DMB();
+    while(mt != mh && midi_count < kMaxMidiPerBlock)
+    {
+        block_midi[midi_count++] = g_midi_ring[mt];
+        mt                       = (mt + 1u) & (kMidiRingSize - 1u);
+    }
+    g_midi_tail = mt;
+
     frame.clock              = host_clk;
-    frame.midi_events        = nullptr;
-    frame.midi_count         = 0u;
+    frame.midi_events        = (midi_count > 0u) ? block_midi : nullptr;
+    frame.midi_count         = midi_count;
     frame.cv_out[0]          = 0.0f;
     frame.cv_out[1]          = 0.0f;
     frame.gate_out           = 0u;
+    frame.in_patched_mask    = patched_mask;
     frame._pad[0]            = 0u;
     frame._pad[1]            = 0u;
-    frame._pad[2]            = 0u;
 
     {
         olearia::CrashGuard::AppletCallScope scope;
@@ -792,11 +937,26 @@ OLEARIA_ITCM_TEXT void AudioCallback(AudioHandle::InputBuffer  in,
         }
     }
 
-    // Simultaneous 12-bit CV OUT 1/2 write + GATE OUT
-    WriteDualDacFast(frame.cv_out[0], frame.cv_out[1]);
-    const bool gate_hi = (frame.gate_out != 0u);
+    // Simultaneous 12-bit CV OUT 1/2 write + GATE OUT (falling back to Host Sidecars when unclaimed)
+    const uint32_t jmask    = app->meta.jack_mask;
+    const uint32_t aflags   = app->meta.applet_flags;
+    const bool     owns_cv1 = ((aflags & OLEARIA_FLAG_OWNS_CV_OUT_1) != 0u)
+                          || ((jmask & OLEARIA_JACK_BIT(OLEARIA_JACK_CV_OUT1)) != 0u);
+    const bool     owns_cv2 = ((aflags & OLEARIA_FLAG_OWNS_CV_OUT_2) != 0u)
+                          || ((jmask & OLEARIA_JACK_BIT(OLEARIA_JACK_CV_OUT2)) != 0u);
+    const bool     owns_go  = ((aflags & OLEARIA_FLAG_OWNS_GATE_OUT) != 0u)
+                         || ((jmask & OLEARIA_JACK_BIT(OLEARIA_JACK_GATE_OUT)) != 0u);
+
+    const float cv0     = Clamp01(owns_cv1 ? frame.cv_out[0] : hostSidecars.GetLfo01());
+    const float cv1     = Clamp01(owns_cv2 ? frame.cv_out[1] : hostSidecars.GetSampleAndHold01());
+    const bool  gate_hi = owns_go ? (frame.gate_out != 0u)
+                                  : ((host_clk.running != 0u) && (host_clk.phase < 0.5f));
+
+    WriteDualDacFast(cv0, cv1);
     patch.gate_output.Write(gate_hi);
-    uiState.gate_out = gate_hi;
+    uiState.cv_out[0] = cv0;
+    uiState.cv_out[1] = cv1;
+    uiState.gate_out  = gate_hi;
 
     cpuLoad.OnBlockEnd();
     uiState.cpu_load = cpuLoad.GetAvgCpuLoad();
@@ -896,6 +1056,7 @@ int main(void)
     ui.OpenPage(hudPage);
 
     patch.StartAdc();
+    patch.midi.StartReceive();
     patch.StartAudio(AudioCallback);
 
     SwitchToApplet(initial_idx, false);
@@ -910,7 +1071,9 @@ int main(void)
     // Start independent hardware watchdog (~2 s timeout) after first applet is running
     olearia::Watchdog::Start(1000u);
 
-    // Initialize internal USB-CDC for .olr hot-loading & telemetry (main-loop drained)
+    // Initialize internal USB-CDC for .olr hot-loading, OLED capture & MIDI bench testing
+    usbService.SetOledFramebuffer(oledCanvas.GetBuffer());
+    usbService.SetMidiHandler(&UsbMidiInjectCallback);
     patch.seed.usb_handle.Init(UsbHandle::FS_INTERNAL);
     patch.seed.usb_handle.SetReceiveCallback(&UsbRxCallback, UsbHandle::FS_INTERNAL);
 #if defined(OTG_FS_IRQn)
@@ -939,6 +1102,7 @@ int main(void)
     while(true)
     {
         olearia::Watchdog::Pet();
+        DrainMidiUart();
 
         // Drain USB-CDC RX ring buffer (keeps protocol parsing & TX out of USB IRQ)
         if(g_usb_rx_tail != g_usb_rx_head)
@@ -961,6 +1125,7 @@ int main(void)
             st.flags = (appletLoader.IsSdMounted() ? 1u : 0u)
                        | (safePassthroughMode ? 2u : 0u)
                        | (livingTape.IsFrozen() ? 4u : 0u);
+            st.in_patched_mask = uiState.in_patched_mask;
             usbService.SetStatus(st);
             usbService.FeedBytes(chunk, got);
         }
@@ -1032,8 +1197,8 @@ int main(void)
 
             if(enter_sleep)
             {
-                patch.display.Fill(false);
-                patch.display.Update();
+                oledCanvas.Fill(false);
+                oledCanvas.Update();
             }
             else
             {
@@ -1048,6 +1213,48 @@ int main(void)
             appletLoader.Rescan();
             ResumeAudioAfterSwap();
             uiState.ShowToast(appletLoader.IsSdMounted() ? "SD rescanned" : "No SD card");
+        }
+
+        if(uiState.requested_bounce_tape)
+        {
+            uiState.requested_bounce_tape = false;
+            OleariaLivingTapeInfo tape_info{};
+            if(!appletLoader.IsSdMounted())
+            {
+                uiState.ShowToast("No SD card!");
+            }
+            else if(!livingTape.GetInfo(&tape_info) || tape_info.valid_frames == 0u)
+            {
+                uiState.ShowToast("Tape empty!");
+            }
+            else
+            {
+                const bool prev_frozen = livingTape.IsFrozen();
+                livingTape.SetFrozen(true);
+                uiState.ShowToast("Bouncing WAV...", 15000);
+                ui.Process();
+
+                livingTape.GetInfo(&tape_info);
+                char wav_name[20] = {0};
+                const bool ok     = appletLoader.BounceLivingTapeToSd(
+                    tape_info,
+                    static_cast<uint32_t>(sample_rate + 0.5f),
+                    wav_name,
+                    sizeof(wav_name),
+                    &olearia::Watchdog::Pet);
+                livingTape.SetFrozen(prev_frozen);
+
+                if(ok)
+                {
+                    char msg[32] = "Saved ";
+                    std::strncat(msg, wav_name, sizeof(msg) - std::strlen(msg) - 1u);
+                    uiState.ShowToast(msg, 3000);
+                }
+                else
+                {
+                    uiState.ShowToast("Bounce failed!");
+                }
+            }
         }
 
         if(uiState.requested_apply_settings)

@@ -208,10 +208,11 @@ typedef struct {
     const OleariaMidiEvent* midi_events;                     /* valid during process() only */
     uint32_t                midi_count;
 
-    /* Outputs written by applet each block */
+    /* Outputs written by applet each block (plus Host cascade jack-sense mask) */
     float                   cv_out[OLEARIA_NUM_CV_OUT];      /* 0..1 -> 0..5V 12-bit DAC */
     uint8_t                 gate_out;                        /* non-zero -> 5V gate out */
-    uint8_t                 _pad[3];
+    uint8_t                 in_patched_mask;                 /* bit 0=IN1 active; bits 1..3=IN2..4 un-normalled */
+    uint8_t                 _pad[2];
 } OleariaAudioFrame;
 
 /**

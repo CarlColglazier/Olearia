@@ -6,7 +6,7 @@
 
 #include "olearia_sdk.h"
 #include "olearia_applet.hpp"
-#include "olearia_patch_compat.hpp"
+#include "host/CascadeSense.hpp"
 #include "host/Crc32.hpp"
 #include "host/HostSidecars.hpp"
 #include "host/LivingTape.hpp"
@@ -15,6 +15,7 @@
 #include "host/SdramArena.hpp"
 #include "host/UsbProtocol.hpp"
 #include "host/UsbService.hpp"
+#include "host/WavBounce.hpp"
 
 namespace
 {
@@ -207,44 +208,6 @@ void TestParamMapping()
     CHECK(Near(olearia_sdk::MapParamValue(meta.params[1], 0.5f), 1000.0f, 1.0f));
     CHECK(Near(olearia_sdk::MapParamValue(meta.params[2], 0.0f), 0.0f));
     CHECK(Near(olearia_sdk::MapParamValue(meta.params[2], 0.99f), 3.0f));
-}
-
-void TestPatchCompat()
-{
-    OleariaHostApi api{};
-    api.sample_rate = 48000.0f;
-
-    olearia_sdk::PatchCompat p;
-    p.Init(&api);
-    CHECK(Near(p.AudioSampleRate(), 48000.0f));
-
-    OleariaAudioFrame frame{};
-    frame.ctrl[0]      = 0.25f;
-    frame.ctrl[3]      = 0.75f;
-    frame.gate_in[0]   = 1u;
-    frame.gate_trig[1] = 1u;
-
-    p.BeginBlock(&frame);
-    p.ProcessAllControls();
-    CHECK(Near(p.GetKnobValue(olearia_sdk::PatchCompat::CTRL_1), 0.25f));
-    CHECK(Near(p.controls[3].GetRawFloat(), 0.75f));
-    CHECK(p.gate_input[olearia_sdk::PatchCompat::GATE_IN_1].State());
-    CHECK(!p.gate_input[olearia_sdk::PatchCompat::GATE_IN_1].Trig());
-    CHECK(p.gate_input[olearia_sdk::PatchCompat::GATE_IN_2].Trig());
-
-    p.seed.dac.WriteValue(olearia_sdk::PatchCompat::DacProxy::Channel::ONE, 2048u);
-    p.seed.dac.WriteValue(olearia_sdk::PatchCompat::DacProxy::Channel::TWO, 4095u);
-    CHECK(Near(frame.cv_out[0], 2048.0f / 4095.0f));
-    CHECK(Near(frame.cv_out[1], 1.0f));
-
-    p.gate_output.Write(true);
-    CHECK(frame.gate_out == 1u);
-
-    p.OnEncoder(3, true);
-    CHECK(p.encoder.Increment() == 3);
-    CHECK(p.encoder.Increment() == 0);
-    CHECK(p.encoder.RisingEdge());
-    CHECK(!p.encoder.RisingEdge());
 }
 
 void TestQspiSettingsStore()
@@ -442,6 +405,144 @@ void TestUsbService()
     size_t uploaded = 0u;
     CHECK(svc.TakeRunHotRequest(&uploaded) && uploaded == sizeof(blob));
     CHECK(!svc.TakeRunHotRequest());
+
+    // OLED capture (two 512B halves) + synthetic MIDI injection
+    uint8_t fake_oled[1024];
+    for(size_t i = 0; i < sizeof(fake_oled); i++)
+        fake_oled[i] = static_cast<uint8_t>((i * 7u + 3u) & 0xFFu);
+    svc.SetOledFramebuffer(fake_oled);
+
+    const uint8_t half0 = 0u;
+    n = olearia::UsbProto::EncodeFrame(olearia::UsbProto::CMD_GET_OLED, 9u, &half0, 1u, wire, sizeof(wire));
+    tx.clear();
+    svc.FeedBytes(wire, n);
+    CHECK(DecodeFirstResponse(tx, resp) && resp.cmd == olearia::UsbProto::RESP_OK && resp.len == 512u
+          && std::memcmp(resp.payload, fake_oled, 512u) == 0);
+
+    const uint8_t half1 = 1u;
+    n = olearia::UsbProto::EncodeFrame(olearia::UsbProto::CMD_GET_OLED, 10u, &half1, 1u, wire, sizeof(wire));
+    tx.clear();
+    svc.FeedBytes(wire, n);
+    CHECK(DecodeFirstResponse(tx, resp) && resp.cmd == olearia::UsbProto::RESP_OK && resp.len == 512u
+          && std::memcmp(resp.payload, fake_oled + 512u, 512u) == 0);
+
+    struct MidiCapture
+    {
+        uint8_t bytes[6];
+        size_t  count = 0u;
+    } mcap;
+    svc.SetMidiHandler(
+        [](uint8_t st_b, uint8_t d1, uint8_t d2, void* u) {
+            auto* c = static_cast<MidiCapture*>(u);
+            if(c->count + 3u <= sizeof(c->bytes))
+            {
+                c->bytes[c->count++] = st_b;
+                c->bytes[c->count++] = d1;
+                c->bytes[c->count++] = d2;
+            }
+        },
+        &mcap);
+
+    const uint8_t midi_pay[6] = {0x90u, 60u, 100u, 0xF8u, 0u, 0u};
+    n = olearia::UsbProto::EncodeFrame(
+        olearia::UsbProto::CMD_INJECT_MIDI, 11u, midi_pay, sizeof(midi_pay), wire, sizeof(wire));
+    tx.clear();
+    svc.FeedBytes(wire, n);
+    CHECK(DecodeFirstResponse(tx, resp) && resp.cmd == olearia::UsbProto::RESP_OK && resp.len == 1u
+          && resp.payload[0] == 2u);
+    CHECK(mcap.count == 6u && std::memcmp(mcap.bytes, midi_pay, 6u) == 0);
+}
+
+void TestCascadeSense()
+{
+    olearia::CascadeSense cs;
+    float                 ch[4][16];
+    const float*          ptrs[4] = {ch[0], ch[1], ch[2], ch[3]};
+
+    // 1. Silence -> mask 0x00
+    std::memset(ch, 0, sizeof(ch));
+    for(int b = 0; b < 10; b++)
+        cs.ProcessBlock(ptrs, 16);
+    CHECK(cs.GetMask() == 0x00u);
+
+    // 2. Normalled cascade IN1 -> IN2 -> IN3 -> IN4 (with 3% resistor tolerance delta)
+    for(int b = 0; b < 20; b++)
+    {
+        for(int i = 0; i < 16; i++)
+        {
+            const float s = 0.4f * sinf(0.25f * static_cast<float>(b * 16 + i));
+            ch[0][i]      = s;
+            ch[1][i]      = s * 0.98f;
+            ch[2][i]      = s * 1.01f;
+            ch[3][i]      = s * 0.99f;
+        }
+        cs.ProcessBlock(ptrs, 16);
+    }
+    CHECK(cs.GetMask() == 0x01u); // IN1 active, IN2..4 normalled
+
+    // 3. Patch external 35-sample-delayed signal (codec insert loop!) into IN3 while IN4 stays normalled to IN3
+    for(int b = 0; b < 20; b++)
+    {
+        for(int i = 0; i < 16; i++)
+        {
+            const int   t   = b * 16 + i;
+            // 440 Hz @ 48 kHz (0.0576 rad/sample) with 35-sample codec round-trip delay
+            const float s1  = 0.4f * sinf(0.0576f * static_cast<float>(t));
+            const float sfb = 0.35f * sinf(0.0576f * static_cast<float>(t - 35));
+            ch[0][i]        = s1;
+            ch[1][i]        = s1;
+            ch[2][i]        = sfb;
+            ch[3][i]        = sfb; // IN4 unpatched -> normalled to IN3!
+        }
+        cs.ProcessBlock(ptrs, 16);
+    }
+    CHECK(cs.GetMask() == 0x05u); // IN1 active + IN3 patched; IN2 & IN4 normalled!
+
+    // 4. Pause between notes (silence) -> holds IN3 patched state without chatter
+    std::memset(ch, 0, sizeof(ch));
+    for(int b = 0; b < 10; b++)
+        cs.ProcessBlock(ptrs, 16);
+    CHECK((cs.GetMask() & 0x04u) != 0u);
+}
+
+void TestWavBounce()
+{
+    uint8_t hdr[44];
+    CHECK(olearia::WavBounce::EncodeHeader(hdr, 100u, 48000u) == 44u);
+    CHECK(std::memcmp(hdr, "RIFF", 4u) == 0);
+    CHECK(std::memcmp(hdr + 8u, "WAVEfmt ", 8u) == 0);
+    CHECK(std::memcmp(hdr + 36u, "data", 4u) == 0);
+
+    // Ring buffer of capacity 4, write_head wrapped to 1, valid_frames = 4 -> chronological order: 1, 2, 3, 0
+    const float c0[4] = {0.4f, 0.1f, 0.2f, 0.3f};
+    const float c1[4] = {-0.4f, -0.1f, -0.2f, -0.3f};
+    const float c2[4] = {2.5f, 0.0f, 0.5f, -2.5f}; // tests +/-1.0 clamping
+    const float c3[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    const float* ptrs[4] = {c0, c1, c2, c3};
+
+    OleariaLivingTapeInfo info{};
+    info.channels        = ptrs;
+    info.capacity_frames = 4u;
+    info.valid_frames    = 4u;
+    info.write_head      = 1u;
+
+    uint8_t pcm[32];
+    CHECK(olearia::WavBounce::EncodeTapeChunkPcm16(info, 0u, 4u, pcm) == 32u);
+
+    auto read_i16 = [&](size_t frame, size_t ch_idx) -> int16_t {
+        const size_t off = frame * 8u + ch_idx * 2u;
+        const uint16_t u = static_cast<uint16_t>(pcm[off])
+                           | static_cast<uint16_t>(static_cast<uint16_t>(pcm[off + 1u]) << 8u);
+        return static_cast<int16_t>(u);
+    };
+
+    // Frame 0 in WAV must come from ring index 1 (0.1f), Frame 3 from ring index 0 (0.4f, clamped +1.0 on ch2)
+    CHECK(std::abs(static_cast<int>(read_i16(0, 0)) - 3277) <= 1);
+    CHECK(std::abs(static_cast<int>(read_i16(1, 0)) - 6553) <= 1);
+    CHECK(std::abs(static_cast<int>(read_i16(2, 0)) - 9830) <= 1);
+    CHECK(std::abs(static_cast<int>(read_i16(3, 0)) - 13107) <= 1);
+    CHECK(read_i16(3, 2) == 32767);  // +2.5f clamped to +32767
+    CHECK(read_i16(2, 2) == -32767); // -2.5f clamped to -32767
 }
 
 } // namespace
@@ -454,10 +555,11 @@ int main()
     TestSceneDeck();
     TestHostSidecars();
     TestParamMapping();
-    TestPatchCompat();
     TestQspiSettingsStore();
     TestUsbProtocol();
     TestUsbService();
+    TestCascadeSense();
+    TestWavBounce();
 
     std::printf("[HOST TESTS] passed=%d failed=%d\n", g_passed, g_failed);
     return g_failed == 0 ? 0 : 1;

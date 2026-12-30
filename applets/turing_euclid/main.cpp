@@ -247,7 +247,8 @@ constexpr OleariaAppletMeta kMeta
           .Jack(OLEARIA_JACK_CV_OUT1, "Pitch")
           .Jack(OLEARIA_JACK_CV_OUT2, "Env")
           .Jack(OLEARIA_JACK_GATE_OUT, "Trig")
-          .Flags(OLEARIA_FLAG_ALLOW_HOST_BAR)
+          .Flags(OLEARIA_FLAG_ALLOW_HOST_BAR | OLEARIA_FLAG_OWNS_CV_OUT_1
+                 | OLEARIA_FLAG_OWNS_CV_OUT_2 | OLEARIA_FLAG_OWNS_GATE_OUT)
           .Build();
 
 } // namespace

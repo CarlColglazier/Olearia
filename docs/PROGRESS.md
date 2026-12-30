@@ -1,114 +1,58 @@
-# Olearia — Progress & Modular Design Notes
+# Olearia — Progress & Strategic Roadmap
 
 *Last updated: 2026-12-29*
 
 ---
 
-## 1. Current State & Milestones
+## 1. Strategic Direction (2026-12-29 Pivot)
 
-### Committed (`ccc979d` on `master`)
-- Updated submodules to latest upstream Daisy libraries:
-  - `lib/libDaisy` → `v9.0.0` (`08087203`)
-  - `lib/DaisySP` → latest `master` (`2c72eaf`)
-- Updated `.gitmodules` to `https://github.com/daisyaudio/{libDaisy,DaisySP}.git`.
-- Modernized `Dockerfile`, `.vscode/c_cpp_properties.json`, `src/ringverb/`, `src/UIHardware.h`, and `src/util.{hpp,cpp}` (zero-heap `const char*`, `powf`).
-- Verified native macOS Apple Silicon ARM toolchain (`/opt/homebrew/bin/arm-none-eabi-gcc` 16.2.1, `dfu-util`, `cmake`).
+### Core Thesis
+The bare-metal Host OS infrastructure (MPU isolation, 64 MiB SDRAM split, A/B QSPI settings, `CrashGuard` instant recovery, ELF static gatekeeper, USB-CDC hot-loader, 6-scenario desktop simulator) is complete. Continuing to add speculative OS/SDK middleware or menu-driven internal modulation fights the single-encoder Daisy Patch form factor while leaving ~90% of the 480 MHz Cortex-M7 idle.
 
-### Committed on `dev` (`1442bf2`, `d17cf2e`, `b256088`; `master` reset to `ccc979d`)
-- **Host OS Upgrades (since `b256088`):**
-  - `src/host/SceneDeck.hpp`: 4-snapshot Scene Deck (`ctrl[4]` + optional `save_state`/`load_state` blob up to `1024 B`, `GATE IN 2` mask flag) with 3% physical knob soft-takeover pickup in `src/Olearia.cpp`.
-  - `src/host/HostSidecars.hpp`: Block-rate `MasterClock` (`OleariaClock`) + triangle LFO/S&H with internal bipolar attenuverter modulation onto `CTRL 1–4`.
-  - `src/host/OleariaUi.hpp`: Added `SceneSidecarPage` (`[Scenes & Mod]`) for scene capture/recall, `GATE IN 2` advance toggle, `BPM`, and `LFO>C1..C4` modulation depths.
-  - `src/host/Watchdog.hpp`: STM32H750 `IWDG1` independent watchdog (~2 s timeout on LSI, debugger-freeze enabled, `RCC->RSR` reset detection with `"WDT reset!"` toast).
-  - `sdk/olearia_patch_compat.hpp`: Header-only `PatchCompat` shim mapping common `libDaisy` `DaisyPatch` idioms onto `OleariaAudioFrame`/`OleariaHostApi`, demonstrated by `applets/compat_trem/`.
-  - `tools/host_tests/` (`make test-host`) & `tools/crash_decode.py` (`CrashRecord` → `arm-none-eabi-addr2line` decoder).
-  - 3 signature `.olr` applets (`applets/chaos/`, `applets/tape_delay/`, `applets/tape_grain/`) plus `applets/compat_trem/` — 7 total `.olr` applets passing ELF gatekeeper, 6-scenario simulator, and `verify_olr`.
-  - `.github/workflows/arm.yml`: runs `make test-host` and triggers on both `master` and `dev`.
-- **ABI v1 Declarative Parameter & Metadata Schema (`sdk/olearia_sdk.h`, `sdk/olearia_applet.hpp`):**
-  - Replaced plain parameter label strings with `OleariaParamDesc` (`28 B`: `name`, `mode`, `curve`, `unit`, `steps`, `min_val`, `max_val`, `default_val`) and Host-pre-mapped `ctrl_val[4]` in `OleariaAudioFrame`.
-  - Fixed-width 388-byte ARM32 `OleariaAppletHeader` (`56 B` `OleariaBinaryPrefix` + `304 B` `OleariaAppletMeta` + 7 callbacks including `save_state`/`load_state`, zero C `enum` types across the ABI boundary, compile-time `_Static_assert` checks).
-  - Added `constexpr` `olearia_sdk::MetaBuilder` + `OLEARIA_DEFINE_APPLET` (with `OLEARIA_EXPORT_APPLET` wrapper), `OleariaClock`, `OleariaMidiEvent`, seqlock `OleariaBlackboard`, `ReadTapeInterpolated()`, and `OLEARIA_FLAG_DISABLE_GUARDRAILS`.
-- **Hardware Isolation, `ITCMRAM` Hot Path & 64 MiB SDRAM Partition (`host/STM32H750IB_olearia_host.lds`, `src/host/{MpuGuard,SdramArena,LivingTape,AppletLoader}.hpp`):**
-  - Mapped `64 KB` `ITCMRAM` (`0x00000000`) for 0-wait-state `.itcmram_text` execution (`AudioCallback`, `GenerateUiEvents`, `WriteDualDacFast`, `LivingTape::RecordBlockIsr`).
-  - Configured 5 Cortex-M7 MPU isolation regions (`MpuGuard`, Regions 3–7): RO Applet Code (`0x24040000`, `224 KB`, excluding top `32 KB` Daisy Bootloader), `XN` `RAM_D2`, preserved Non-Cacheable `32 KB` Host DMA, RO `24 MiB` Living Tape during applet `process()`, and `32 B` `NO_ACCESS` DTCM stack guard.
-  - Partitioned all `64 MiB` SDRAM (`SdramMap`): `24 MiB` persistent Living Tape (`0xC0000000`), `8 MiB` `.olr` Hot Bank (`0xC1800000`) for instant cached switching, and `32 MiB` per-applet Scratch Arena (`0xC2000000`).
-- **Runtime Hardening, Persistence & Shared DSP (`CrashGuard`, `QspiSettingsStore`, `OleariaUi`, `ReverbCore`, `Olearia.cpp`):**
-  - `CrashGuard`: added `System::InitBackupSram()`, enabled `SCB->SHCSR` (`MEM|BUS|USGFAULTENA`), `in_applet_depth` `AppletCallScope` attribution, `SKIP_TIMEOUT` instant recovery (`~100 ms`), and `crash_count >= 2` `SafePassthrough` boot-loop protection (`5 s` healthy uptime reset).
-  - `QspiSettingsStore`: power-loss atomic 2-sector A/B ping-pong QSPI store (`0x90000000` / `0x90001000`) with `SCB_InvalidateDCache_by_Addr`, `seq` counter, and CRC-32.
-  - Audio ISR upgrades: single-stage `CtrlConditioner` (direct raw ADC read avoiding `libDaisy` double-smoothing), atomic `DAC1->DHR12RD` dual CV write, and explicit NVIC IRQ priority hierarchy (`Audio 1,0` > `ADC 2,0` > `MIDI 3,0` > `OLED 4,0` > `SDMMC1 5,0`).
-  - Extracted shared `olearia_dsp::ReverbCore` (`src/host/ReverbCore.hpp`) used by `BuiltinReverb` (eliminating duplicate Reverb DSP between Host fallback and `reverb.olr`), and upgraded `HudPage` with formatted unit readouts, Living Tape badge, and Jack Map X-Ray.
-- **ELF Static Gatekeeper & Per-Applet LGPL Support (`sdk/applet.mk`, `sdk/olearia_pack.py`):**
-  - Added link-time heap trap (`--wrap=malloc/calloc/realloc/free/_sbrk`), `-fno-threadsafe-statics`, `-fstack-usage` + `--elf`/`--su-dir` static gatekeeper invocation in `sdk/applet.mk`, and `USE_DAISYSP_LGPL := 1` isolation.
-- **6-Scenario Simulator Testbench (`tools/olearia_sim/`):**
-  - Upgraded to an auto-discovering 6-scenario `olearia_sim` testbench with real bitmap font `.pgm` OLED renders and optional `.wav` output.
-
-### Verified on Hardware (`2026-12-29`, `dev`)
-- Flashed Daisy Bootloader (`v6.4`, 2000 ms) and Olearia Host OS (`BOOT_SRAM` @ `0x90040000`) to physical Daisy Patch.
-- **Fixed `ITCMRAM` `INVSTATE` UsageFault crash (`PC=0x00000000`, `LR=0x00000AB3`, `CFSR=0x00020000`):** moved `AudioCallback` and `LivingTape::RecordBlockIsr` back to AXI SRAM (I-Cache enabled) in `src/Olearia.cpp` and `src/host/LivingTape.hpp`, eliminating the cross-region `ld` veneer fault at `System::GetTick()`.
-- **Fixed MicroSD mounting (`NO SD`):** switched `SdmmcHandler::Config::width` to `BusWidth::BITS_1` in `src/host/AppletLoader.cpp`.
-- **Fixed applet encoder escape trap:** added a 600 ms long-press detector in `GenerateUiEvents()` (`src/Olearia.cpp`) emitting `isRetriggering = true` so holding the encoder cleanly exits applets like `turing_euclid` back to the **OLEARIA** menu.
-- **Wired USB-CDC hot-loading:** connected `usbService` to `patch.seed.usb_handle` (`FS_INTERNAL`, `OTG_FS_IRQn` priority `5,0`, 4 KB main-loop RX ring buffer) and added `AppletLoader::LoadFromBuffer()` sharing `LoadValidatedImage()`.
-
-### Previous Baseline (`2026-12-25`)
-- Built standalone `.olr` applets (`reverb.olr`, `noise.olr`, `scope.olr`), `OLEARIA_MAGIC = 'OLRA'` packer/verifier, FPU `FZ | DN` denormal protection, and initial [SPEC.md](file:///Users/carlcolglazier/Documents/programs/Olearia/docs/SPEC.md) + [DSP_SURVEY.md](file:///Users/carlcolglazier/Documents/programs/Olearia/docs/DSP_SURVEY.md).
-- Verified physical Daisy Patch bring-up (`make program-boot` @ `0x08000000`, `make program-dfu` @ `0x90040000`).
+**Strategic rules going forward:**
+1. **Freeze OS/ABI middleware & prune dead weight:** Cut unused/speculative surface (`src/util.*`, `tools/webserial_uploader.html`, `sdk/olearia_patch_compat.hpp`, `applets/compat_trem/`). Do not add new Host submenus, internal mod-matrix options, or SDK abstractions unless a real musical applet hits a hard wall.
+2. **Treat USB-CDC as an unbeatable bench dev/test port, MicroSD as the rack port:** Once mounted in a Eurorack skiff, Daisy Seed's micro-USB is inside the case. Use USB-CDC for `<1 s` `make run-usb` iteration, synthetic MIDI/clock injection (`--midi`, `--midi-clock`), and live `128×64` `.pgm` OLED screenshot capture (`--oled`).
+3. **Exploit Daisy Patch's unfair hardware advantages over stereo pedals/DAWs:**
+   - **24 MiB Persistent Living Tape:** 30-second 4-channel (`Dry 1–2 + Wet 1–2`) rolling history that survives `<1 ms` applet swaps, paired with **1-click retroactive 4-channel WAV bounce to MicroSD (`0:/captures/take_NNN.wav`)** and deep multi-voice tape/granular applets.
+   - **Software Cascade Jack-Sense (`in_patched_mask`):** Use 0-sample-lag ADC correlation across `IN 1 → IN 2 → IN 3 → IN 4` to detect physical cables on `IN 2–4` in software—unlocking **zero-menu `OUT 3–4 → analog rack → IN 3–4` external feedback/insert loops**.
+   - **Full `4×4` Audio (`0.33 ms` latency) + DC CV/Gate Outs + Heavy-Hitting DSP:** Spend the 480 MHz Cortex-M7 budget on deep, modular-native DSP engines rather than placeholder stereo pedal effects.
 
 ---
 
-## 2. Pending Verification & Next Immediate Tasks
+## 2. Current State & Verified Milestones (`dev`)
 
-1. **Hardware Bring-Up Checklist (on Daisy Patch):**
-   - [x] Flash bootloader & Host OS, boot into built-in Reverb cleanly.
-   - [x] Mount FAT32 MicroSD (`BusWidth::BITS_1`), scan and load `.olr` applets from `/applets/`.
-   - [x] Verify 600 ms encoder long-press exits applets that claim `on_encoder` (e.g. `turing_euclid`) and submenus (`[Scenes & Mod]`, `[Settings]`).
-   - [x] Test USB-CDC hot-load end-to-end (`make run-usb APPLET=tape_delay`, `--ping --status --crash` → `cpu=9%`, `sd_mounted=True`, `count=0`).
-   - [x] Verify Jack Map X-Ray, 30 s screensaver sleep/wake.
-   - [x] Test `SceneDeck` capture/recall, 3% knob pickup, `GATE IN 2` Scene Advance, and `SceneSidecarPage` (`BPM` / `LFO>C1..C4`).
-   - [x] Test `[Save Default]` across a power cycle (A/B QSPI sectors `0x90000000`/`0x90001000`).
-   - [x] Verify `CrashGuard` instant recovery & `Safe Thru` boot-loop fallback.
-   - [ ] Audio/CV patch shakeout across all 8 applets (`IN 1–2 → OUT 1–2`, `GATE IN 1` Freeze, Living Tape `TP:R`/`TP:H`, `IWDG1` watchdog reset).
-2. **Merge `dev` → `master` when hardware-verified:**
-   - Once hardware verification looks solid, push/merge `dev` into `master` and confirm GitHub Actions CI passes.
-3. **Upstream `daisyaudio/libDaisy` Bug Report (Pinned for later):**
-   - `Stack<T, capacity>(std::initializer_list<T>)` in `lib/libDaisy/src/util/Stack.h` passes `buffer_` to `StackBase` before `buffer_` is default-initialized (C++ base-before-member UB), silently zeroing `UiCanvasDescriptor::screenSaverTimeOut` since PR `#445` (`da2df485`). Also `UI::Process()` re-flushes the blank screen every loop once `screenSaverOn == true`. Worked around cleanly in `src/Olearia.cpp`.
+### Verified on Physical Daisy Patch (`2026-12-29`)
+- Flashed Daisy Bootloader (`v6.4`) and Olearia Host OS (`BOOT_SRAM` @ `0x90040000`).
+- Fixed `ITCMRAM` `INVSTATE` cross-region veneer fault by keeping `AudioCallback` and `LivingTape::RecordBlockIsr` in I-Cached AXI SRAM.
+- Fixed MicroSD mounting (`SdmmcHandler::Config::width = BusWidth::BITS_1`) and verified `/applets/*.olr` scanning and SDRAM Hot Bank caching.
+- Added 600 ms encoder long-press escape out of applets and submenus, and split `[Applets (N)]` into `AppletListPage`.
+- Verified end-to-end USB-CDC hot-loading (`make run-usb`) and telemetry (`--ping --status --crash`), Jack Map X-Ray, 30 s screensaver, `SceneDeck`, `[Save Default]` A/B QSPI persistence, and `CrashGuard` recovery.
+- Wired TRS UART MIDI input (`OleariaMidiEvent` lock-free SPSC ring buffer + 24 PPQN MIDI Clock / Start / Stop sync).
+
+### Core Architecture Baseline
+- **Submodules & Toolchain:** `libDaisy v9.0.0`, latest `DaisySP`, ARM GCC 16.2.1 (`-fno-exceptions -fno-rtti`, link-time `--wrap=malloc` heap trap, `.su` stack gatekeeper).
+- **64 MiB SDRAM Map:** `24 MiB` MPU-protected Living Tape (`0xC0000000`), `8 MiB` `.olr` Hot Bank + USB staging (`0xC1800000`), `32 MiB` per-applet Scratch Arena (`0xC2000000`).
+- **Safety & Verification:** 5 Cortex-M7 MPU isolation regions (`MpuGuard`), `IWDG1` hardware watchdog (~2 s), 6-scenario `olearia_sim` + `sim_wav_audit.py` audio health CI, and `make test-host` desktop unit test suite.
 
 ---
 
-## 3. Modular-First Design Philosophy & Hardware Constraints
+## 3. Active Execution Plan
 
-### Core Insight
-A 480 MHz Eurorack module won't beat a DAW on raw plugin count. Its real advantages are:
-- **Sub-millisecond round-trip latency** (16 samples = `0.33 ms`, potentially 8 samples = `0.17 ms`) enabling phase-tight external analog feedback loops.
-- **17 patchable jacks** (`4 IN`, `4 OUT`, `4 CTRL+CV`, `2 GATE IN`, `2 CV OUT`, `1 GATE OUT`, plus TRS MIDI) where audio and control signals can cross-patch freely.
-- **Tactile, zero-menu immediacy** and **patch-programmability** (wiring changes behavior).
+### Phase 1 — Prune & Bench Instrumentation (`dev`)
+- [x] Prune YAGNI dead weight (`src/util.{hpp,cpp}`, `tools/webserial_uploader.html`, `sdk/olearia_patch_compat.hpp`, `applets/compat_trem/`).
+- [x] Add `MirroredOledCanvas` + `CMD_GET_OLED` (`--oled snap.pgm`) and `CMD_INJECT_MIDI` (`--midi`, `--midi-clock BPM`) to `UsbService` and `tools/olearia_usb.py` for hardware-in-the-loop bench testing without external gear.
 
-### Critical Daisy Patch Hardware Fact: `IN 1 → IN 2 → IN 3 → IN 4` Cascade Normaling
-- Daisy Patch audio inputs are **hardware-normalled in cascade** (`IN 1 → 2 → 3 → 4`) with **no jack-sense pins** exposed to the STM32.
-- **Gotcha to avoid:** Never assume an unpatched `IN 3` is `0V` (e.g., blindly summing `IN 3` into a high-gain feedback return will feed `IN 1` back into the loop unless gated or designed for it).
-- **Superpower to embrace:** Design applets and routing *with* the cascade so plugging/unplugging a single cable physically reconfigures the patch (zero-cable mults, external sidechain/keying, self-FM vs external ring-mod).
+### Phase 2 — Signature Modular Differentiators
+- [x] **Software Cascade Jack-Sense (`src/host/CascadeSense.hpp`):** 0-lag sample correlation detector across `IN 1→2→3→4`, exposing `frame->in_patched_mask` (ABI-compatible in `OleariaAudioFrame`) and live `[PAT]`/`[NRM]` status in Jack Map X-Ray.
+- [x] **Retroactive Living Tape WAV Bounce (`src/host/WavBounce.hpp`):** 1-click `[Bounce Tape]` in `BrowserPage` writing chronological 4-channel 16-bit PCM WAV (`0:/captures/take_NNN.wav`) via IDMA-safe `.axisram_bss` chunked writes while petting `IWDG1`.
 
----
+### Phase 3 — Flagship DSP Engines
+- [x] **Flagship `TapeGrain` (`applets/tape_grain/`):** Upgrade from 2 linear grains to a **16-voice Hann-windowed stereo grain cloud** reading the 24 MiB Living Tape, with transient auto-slicing, harmonic pitch steps (`-12, -7, 0, +7, +12` + fine detune), stereo pan spread, and dual allpass smear.
+- [x] **Open-Loop `TapeDelay` (`applets/tape_delay/`):** Upgrade to a **16-second stereo varispeed tape delay** (`3 MiB` SDRAM) with `OleariaClock` sync / free time, wow & flutter, soft tape saturation + head bump, and **automatic `OUT 3–4 → external Eurorack → IN 3–4` analog feedback insert** switched seamlessly via `frame->in_patched_mask`.
+- [ ] **Modal / Sympathetic Resonator (`applets/resonator/`):** 24–48 mode stereo modal bank excited by `IN 1` audio/pings; `OUT 1–2` odd/even stereo modes, `OUT 3` exciter/sub, `CV 1` decay envelope.
+- [ ] **Cascade Cross-Mod & Wavefolder (`applets/cross_fold/`):** `IN 1` carrier × `IN 2` modulator — self-FM / wavefolder when unpatched, automatic through-zero cross-mod / ring-mod / formant modulator when `IN 2` is patched (`in_patched_mask & 0x02`).
+- [ ] **Audio → CV "Rack Conductor" (`applets/conductor/`):** `IN 1` pitch tracker (`CV 1` `1V/oct`), envelope follower (`CV 2`), onset transient detector (`GATE OUT`), and sub-octave / clock-divided audio (`OUT 1–4`).
 
-## 4. Candidate Features & Future Roadmap
-
-### A. Developer Workflow & Host OS Upgrades
-1. **`make run-usb` (USB-CDC `.olr` Hot-Loader & Telemetry):**
-   - Stream `.olr` binaries directly from desktop `make run-usb` over USB-CDC into the `8 MiB` SDRAM Hot Bank for instant edit-compile-run iteration without swapping MicroSD cards, paired with live `CrashGuard` fault telemetry and OLED framebuffer streaming.
-2. **Internal Sidecar-to-CTRL Modulation:**
-   - Route built-in Host Sidecars (Chaos/LFO/S&H, Sequencer, Envelope Follower) internally into `CTRL 1–4` (`ctrl[4]` / `ctrl_val[4]`) in addition to `CV OUT 1–2` and `GATE OUT`.
-3. **Host Sidecars, Scene Deck & QSPI Calibration UI:**
-   - Expose Master Clock / TRS MIDI, 4-snapshot Scene Deck (`save_state`/`load_state` + `GATE IN 2` mask), guided `1V/oct` QSPI calibration, Living Tape WAV bounce (`0:/captures/take_NNN.wav`), and `OleariaHostApi` v1.1 SD asset helpers (`load_wav_sdram`, `load_scale`, `quantize_norm_voct`).
-4. **Configurable Screensaver & UI Settings:**
-   - Expose screensaver timeout (`Off / 15s / 30s / 60s / 5m`), guardrail toggle, and Living Tape channel mode in the Host UI.
-
-### B. Modular-Native Applet Ideas
-- **Rack Brains & Analog Conductors:**
-  - *Audio → CV Extractor:* `IN 1` → calibrated `1V/oct` pitch (`CV 1`), envelope follower (`CV 2`), onset triggers (`GATE OUT`).
-  - *Evolving Pattern / Scale Engine:* Clocked Turing/Markov/Euclidean sequencer reading `.scl` scales off SD (`CV 1` pitch, `CV 2` accent, `GATE OUT` trig, `OUT 1–4` clock divisions/pings).
-  - *Chaos / Lorenz Attractor Modulator:* Coupled slow CV (`CV 1–2`), threshold gates (`GATE OUT`), audio-rate chaos (`OUT 1–4`).
-- **SDRAM Time, Texture & Hybrid Feedback:**
-  - *Open-Loop Stereo Tape Delay:* Minutes of `32 MiB` SDRAM buffer, wow/flutter/saturation, clock sync, optional `OUT 3` Feedback Send / `IN 3` Feedback Return.
-  - *Transient-Sliced Granular / Micro-Looper:* Reads directly from the persistent `24 MiB` Living Tape (`ReadTapeInterpolated`), auto-slices on `IN 3` transients, emits grain triggers on `GATE OUT`.
-  - *Real-Time Convolution / Resonant Body:* Loads short `.wav` IRs off SD into SDRAM.
-- **Patch-Programmable `IN 1→2→3→4` Processors:**
-  - *Self-Ducking / Sidechain Reverb*, *4-Band Spectral Resonator / Quad Delay*, *Self-FM / External Ring-Mod & Wavefolder*.
+### Phase 4 — Physical Rack Shakeout
+- [ ] Audio/CV patch shakeout on Daisy Patch across all applets (`IN 1–2 → OUT 1–2`, `OUT 3 → VCF → IN 3` analog insert auto-detect, `GATE IN 1` Freeze, Living Tape `[Bounce Tape]` WAV export).
+- [ ] Upstream `daisyaudio/libDaisy` bug report for `Stack<T, capacity>(std::initializer_list<T>)` base-before-member UB zeroing `screenSaverTimeOut`.

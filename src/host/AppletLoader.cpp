@@ -10,6 +10,7 @@
 #include "host/CrashGuard.hpp"
 #include "host/Crc32.hpp"
 #include "host/MpuGuard.hpp"
+#include "host/WavBounce.hpp"
 
 #define OLEARIA_AXI_SRAM_BSS __attribute__((section(".axisram_bss")))
 
@@ -624,6 +625,92 @@ size_t AppletLoader::LoadFileMainLoop(const char* path, void* dst, size_t max_by
 
     f_close(&g_file);
     return total;
+}
+
+bool AppletLoader::BounceLivingTapeToSd(const OleariaLivingTapeInfo& tape,
+                                        uint32_t                     sample_rate_hz,
+                                        char*                        out_filename,
+                                        size_t                       out_filename_len,
+                                        void (*pet_watchdog)())
+{
+    if(__get_IPSR() != 0u)
+        return false;
+    if(!sd_mounted_ || !tape.channels || tape.capacity_frames == 0u || tape.valid_frames == 0u)
+        return false;
+
+    const FRESULT mk_res = f_mkdir("0:/captures");
+    if(mk_res != FR_OK && mk_res != FR_EXIST)
+        return false;
+
+    char full_path[40] = "0:/captures/take_001.wav";
+    char short_name[16] = "take_001.wav";
+    for(int n = 1; n <= 999; n++)
+    {
+        const char d2 = static_cast<char>('0' + ((n / 100) % 10));
+        const char d1 = static_cast<char>('0' + ((n / 10) % 10));
+        const char d0 = static_cast<char>('0' + (n % 10));
+        full_path[17]  = d2;
+        full_path[18]  = d1;
+        full_path[19]  = d0;
+        short_name[5]  = d2;
+        short_name[6]  = d1;
+        short_name[7]  = d0;
+        if(f_stat(full_path, &g_fno) != FR_OK)
+            break;
+    }
+
+    if(f_open(&g_file, full_path, FA_WRITE | FA_CREATE_ALWAYS) != FR_OK)
+        return false;
+
+    const uint32_t valid = tape.valid_frames <= tape.capacity_frames ? tape.valid_frames
+                                                                     : tape.capacity_frames;
+
+    // 1. Write 44-byte RIFF/WAVE header via 32B-aligned AXI SRAM chunk buffer
+    std::memset(g_io_chunk, 0, 64u);
+    const size_t hdr_bytes = WavBounce::EncodeHeader(g_io_chunk, valid, sample_rate_hz);
+    SCB_CleanDCache_by_Addr(reinterpret_cast<uint32_t*>(g_io_chunk), 64);
+    UINT    written = 0u;
+    FRESULT res     = f_write(&g_file, g_io_chunk, static_cast<UINT>(hdr_bytes), &written);
+    if(res != FR_OK || written != hdr_bytes)
+    {
+        f_close(&g_file);
+        return false;
+    }
+
+    // 2. Stream chronological 4-ch PCM16 frames in 4096 B (512-frame) chunks
+    constexpr uint32_t kFramesPerChunk = sizeof(g_io_chunk) / WavBounce::kBlockAlign;
+    uint32_t           done            = 0u;
+    while(done < valid)
+    {
+        if(pet_watchdog)
+            pet_watchdog();
+
+        const uint32_t rem   = valid - done;
+        const uint32_t nfrm  = rem > kFramesPerChunk ? kFramesPerChunk : rem;
+        const size_t   bytes = WavBounce::EncodeTapeChunkPcm16(tape, done, nfrm, g_io_chunk);
+        if(bytes == 0u)
+            break;
+
+        const uint32_t clean_len = static_cast<uint32_t>((bytes + 31u) & ~static_cast<size_t>(31u));
+        SCB_CleanDCache_by_Addr(reinterpret_cast<uint32_t*>(g_io_chunk),
+                                static_cast<int32_t>(clean_len));
+        written = 0u;
+        res     = f_write(&g_file, g_io_chunk, static_cast<UINT>(bytes), &written);
+        if(res != FR_OK || written != bytes)
+        {
+            f_close(&g_file);
+            return false;
+        }
+        done += nfrm;
+    }
+
+    f_sync(&g_file);
+    f_close(&g_file);
+    if(pet_watchdog)
+        pet_watchdog();
+
+    CopyStr(out_filename, out_filename_len, short_name);
+    return true;
 }
 
 } // namespace olearia
