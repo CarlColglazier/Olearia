@@ -631,6 +631,7 @@ OLEARIA_ITCM_TEXT inline void WriteDualDacFast(float cv0, float cv1)
     const uint32_t d1 = static_cast<uint32_t>(Clamp01(cv0) * 4095.0f);
     const uint32_t d2 = static_cast<uint32_t>(Clamp01(cv1) * 4095.0f);
     DAC1->DHR12RD     = (d2 << 16u) | d1;
+    DAC1->SWTRIGR     = DAC_SWTRIGR_SWTRIG1 | DAC_SWTRIGR_SWTRIG2;
 }
 
 void PauseAudioForSwap()
@@ -1264,6 +1265,7 @@ OLEARIA_ITCM_TEXT void AudioCallback(AudioHandle::InputBuffer  in,
             DAC1->DHR12RD
                 = (static_cast<uint32_t>(usbDacCode[1] & 0x0FFFu) << 16u)
                   | static_cast<uint32_t>(usbDacCode[0] & 0x0FFFu);
+            DAC1->SWTRIGR = DAC_SWTRIGR_SWTRIG1 | DAC_SWTRIGR_SWTRIG2;
             uiState.cv_out[0] = static_cast<float>(usbDacCode[0]) / 4095.0f;
             uiState.cv_out[1] = static_cast<float>(usbDacCode[1]) / 4095.0f;
         }
@@ -1445,6 +1447,7 @@ OLEARIA_ITCM_TEXT void AudioCallback(AudioHandle::InputBuffer  in,
         DAC1->DHR12RD
             = (static_cast<uint32_t>(usbDacCode[1] & 0x0FFFu) << 16u)
               | static_cast<uint32_t>(usbDacCode[0] & 0x0FFFu);
+        DAC1->SWTRIGR = DAC_SWTRIGR_SWTRIG1 | DAC_SWTRIGR_SWTRIG2;
         uiState.cv_out[0] = static_cast<float>(usbDacCode[0]) / 4095.0f;
         uiState.cv_out[1] = static_cast<float>(usbDacCode[1]) / 4095.0f;
     }

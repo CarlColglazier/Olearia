@@ -45,10 +45,11 @@ struct ModalVoice
 {
     float re;
     float im;
-    float a;    // r * cos(w)
-    float b;    // r * sin(w)
-    float gain; // excitation/output weight
-    float pan;  // 0 = odd/L bias, 1 = even/R bias
+    float a;         // r * cos(w)
+    float b;         // r * sin(w)
+    float gain;      // continuous audio excitation weight (r-compensated)
+    float ping_gain; // impulse/ping excitation weight (decay-independent)
+    float pan;       // 0 = odd/L bias, 1 = even/R bias
 };
 
 const OleariaHostApi* g_host      = nullptr;
@@ -118,9 +119,10 @@ void UpdateModalCoeffs(float f0_hz, float struct01, float decay01, float bright0
 
         if(freq >= max_freq || freq < 16.0f)
         {
-            g_modes[k].a    = 0.0f;
-            g_modes[k].b    = 0.0f;
-            g_modes[k].gain = 0.0f;
+            g_modes[k].a         = 0.0f;
+            g_modes[k].b         = 0.0f;
+            g_modes[k].gain      = 0.0f;
+            g_modes[k].ping_gain = 0.0f;
             continue;
         }
 
@@ -146,13 +148,16 @@ void UpdateModalCoeffs(float f0_hz, float struct01, float decay01, float bright0
         if(nyq_fade < 0.0f)
             nyq_fade = 0.0f;
 
-        // Balance modal gain across decay times so continuous excitation stays clean
-        // (pole steady-state gain scales as 1/(1-r), so scale by sqrt(1-r) for natural ring + headroom).
+        // Balance continuous audio gain across decay times so drones/sines stay clean
+        // (pole steady-state gain scales as 1/(1-r), so compensate for continuous excitation).
         const float damp_norm = (1.0f - r) * 850.0f;
         const float q_comp    = 1.0f / sqrtf(damp_norm > 0.25f ? damp_norm : 0.25f);
         const float excite_w  = 0.0045f + 0.025f * (1.0f - r) * 200.0f;
         const float w_raw     = (excite_w < 0.055f ? excite_w : 0.055f) * q_comp;
-        g_modes[k].gain       = (w_raw / powf(fk, tilt_exp)) * nyq_fade;
+        const float tilt_w    = nyq_fade / powf(fk, tilt_exp);
+        g_modes[k].gain       = w_raw * tilt_w;
+        // Impulse/ping excitation stays strong and consistent at EVERY decay setting
+        g_modes[k].ping_gain  = 0.145f * tilt_w;
         // Alternate odd/even partials across stereo field for wide sympathetic image
         g_modes[k].pan        = (k & 1u) ? 0.78f : 0.22f;
     }
@@ -184,8 +189,9 @@ bool AppletInit(const OleariaHostApi* host)
         g_modes[k].im   = 0.0f;
         g_modes[k].a    = 0.0f;
         g_modes[k].b    = 0.0f;
-        g_modes[k].gain = 0.0f;
-        g_modes[k].pan  = (k & 1u) ? 0.78f : 0.22f;
+        g_modes[k].gain      = 0.0f;
+        g_modes[k].ping_gain = 0.0f;
+        g_modes[k].pan       = (k & 1u) ? 0.78f : 0.22f;
     }
 
     UpdateModalCoeffs(g_pitch_sm, 0.20f, 0.58f, 0.60f, false);
@@ -272,24 +278,27 @@ void AppletProcess(OleariaAudioFrame* frame)
         const float in_r = in2_patched ? frame->in[1][i] : in_l;
         const float audio_ex = 0.5f * (in_l + in_r);
 
-        // Velocity-scaled mallet ping burst (short click + noise burst)
+        // Velocity-scaled mallet ping burst (~2 ms body: crisp click + filtered noise)
         float ping = 0.0f;
         if(g_ping_env > 0.0005f)
         {
             const float nse = NextNoise();
-            ping            = g_ping_env * g_ping_vel * (0.65f + 0.35f * nse);
-            g_ping_env *= 0.968f;
+            ping            = g_ping_env * g_ping_vel * (0.60f + 0.40f * nse);
+            g_ping_env *= 0.985f;
         }
 
-        const float exciter = SoftClip94(audio_ex * 0.85f + ping * 0.72f);
+        const float audio_drv = SoftClip94(audio_ex * 0.85f);
+        const float ping_drv  = ping * 0.75f;
+        const float exciter   = SoftClip94(audio_drv + ping_drv);
 
         float sum_l = 0.0f;
         float sum_r = 0.0f;
 
         for(size_t k = 0; k < kNumModes; k++)
         {
-            ModalVoice& m = g_modes[k];
-            const float next_re = m.re * m.a - m.im * m.b + exciter * m.gain;
+            ModalVoice& m       = g_modes[k];
+            const float ex_k    = audio_drv * m.gain + ping_drv * m.ping_gain;
+            const float next_re = m.re * m.a - m.im * m.b + ex_k;
             const float next_im = m.re * m.b + m.im * m.a;
             m.re                = next_re;
             m.im                = next_im;
