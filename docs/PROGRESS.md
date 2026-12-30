@@ -52,7 +52,7 @@ The bare-metal Host OS infrastructure (MPU isolation, 64 MiB SDRAM split, A/B QS
 - [x] **Flagship `TapeGrain` (`applets/tape_grain/`):** Upgrade from 2 linear grains to a **16-voice Hann-windowed stereo grain cloud** reading the 24 MiB Living Tape, with transient auto-slicing, harmonic pitch steps (`-12, -7, 0, +7, +12` + fine detune), stereo pan spread, and dual allpass smear.
 - [x] **Open-Loop `TapeDelay` (`applets/tape_delay/`):** Upgrade to a **16-second stereo varispeed tape delay** (`3 MiB` SDRAM) with `OleariaClock` sync / free time, wow & flutter, soft tape saturation + head bump, and **automatic `OUT 3–4 → external Eurorack → IN 3–4` analog feedback insert** switched seamlessly via `frame->in_patched_mask`.
 - [x] **Modal / Sympathetic Resonator (`applets/resonator/`):** 24–48 mode stereo modal bank excited by `IN 1` audio/pings; `OUT 1–2` odd/even stereo modes, `OUT 3` exciter/sub, `CV 1` decay envelope.
-- [ ] **Cascade Cross-Mod & Wavefolder (`applets/cross_fold/`):** `IN 1` carrier × `IN 2` modulator — self-FM / wavefolder when unpatched, automatic through-zero cross-mod / ring-mod / formant modulator when `IN 2` is patched (`in_patched_mask & 0x02`).
+- [x] **Cascade Cross-Mod & Wavefolder (`applets/cross_fold/`):** `IN 1` carrier × `IN 2` modulator — self-FM / wavefolder when unpatched, automatic through-zero cross-mod / ring-mod / formant modulator when `IN 2` is patched (`in_patched_mask & 0x02`).
 - [ ] **Audio → CV "Rack Conductor" (`applets/conductor/`):** `IN 1` pitch tracker (`CV 1` `1V/oct`), envelope follower (`CV 2`), onset transient detector (`GATE OUT`), and sub-octave / clock-divided audio (`OUT 1–4`).
 
 ### Phase 4 — Physical Rack Shakeout
